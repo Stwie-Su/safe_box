@@ -1,19 +1,4 @@
-/**
- * @file hal_camera.h
- * 相机的统一接口：界面和人脸线程都只调这里，不直接碰 V4L2。
- *
- * 分了三层，读的时候按这个顺序：
- *   业务 / 界面  →  hal_camera.h（本文件，稳定接口）
- *                →  camera_service.c（选后端、转发、降级）
- *                →  backend_v4l2.c（真正读摄像头） / backend_none.c（没有相机的占位）
- *
- * 打不开摄像头不算失败：内部自动换成空后端，程序照常启动，预览区显示占位。
- *
- * 谁在什么时候调：
- *   - 开机：hal_camera_init() → hal_camera_start()
- *   - face 线程：循环调 hal_camera_frame() 取帧，用完 release
- *   - 退出：先 stop 再 deinit（顺序反了线程会卡在取帧上）
- */
+/* 摄像头后端接口。停止采集并等待在途操作结束后才能释放映射。 */
 #pragma once
 
 #include <stdint.h>

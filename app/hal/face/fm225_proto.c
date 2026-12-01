@@ -1,21 +1,4 @@
-/**
- * @file fm225_proto.c
- * FM22x 协议解析器实现（Sprint3 步骤 3c，规约 §5.20）。
- *
- * 状态机（逐字节推进）：
- *   WAIT_SYNC0 → WAIT_SYNC1 → WAIT_MSGID → WAIT_SIZE_H → WAIT_SIZE_L
- *   → WAIT_DATA(N 字节) → WAIT_XOR → 回调出帧 → WAIT_SYNC0
- *
- * 容错策略：
- *   - 帧头错位（非 EF/AA 字节）：丢弃当前候选，从下一个字节重新找帧头（resync 计数）；
- *   - Size 超 FM225_MAX_DATA：按坏帧丢弃（识别链路不应出现长帧），重同步；
- *   - XOR 校验失败：丢弃整帧（bad_checksum 计数），缓冲里若还含 0xEF 则继续重同步；
- *   - 粘包：feed 循环处理，一帧校验通过立即回调，缓冲余下字节继续走状态机；
- *   - 半包：跨 feed 调用累积，state/buf/got 都在 ctx 里。
- *
- * XOR 范围（手册 §六(一)）：整条协议除去 SyncWord 部分，其余字节按位 XOR
- *   —— 即 MsgID、Size 高低位、Data 全部参与，不含 0xEF 0xAA。
- */
+/* FM225 字节流解析。每个上下文独立保存半帧，校验通过后同步回调。 */
 
 #include "fm225_proto.h"
 

@@ -1,19 +1,11 @@
-# 交叉编译工具链：百问网 100ask SDK 自带 Buildroot 2020.02 工具链
-#
-# 为什么用 arm-buildroot-linux-gnueabihf-gcc 而非 Linaro 6.2.1：
-#   1) LVGL v9 的 evdev(触摸) 后端依赖 libevdev，Buildroot sysroot 已带 ARM 版 libevdev；
-#      Linaro 6.2.1 的 sysroot 没有 libevdev，链接会报 `cannot find -levdev`。
-#   2) 与板子 rootfs 同源（同一个 Buildroot 2020.02 / 同一 glibc），ABI 完全一致，
-#      链接、运行时不会有 glibc 版本不匹配问题。
-#
-# 用法（在 Ubuntu 服务器 192.168.150.139 上）：
-#   cmake -B build -GNinja -DCMAKE_TOOLCHAIN_FILE=cmake/user_cross_compile_setup.cmake
-#   cmake --build build
-
+# i.MX6ULL 使用与目标 rootfs 配套的 Buildroot 工具链。
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR arm)
 
-set(BR_HOST /home/book/100ask_imx6ull-sdk/Buildroot_2020.02.x/output/host)
+set(SAFE_BUILDROOT_HOST "$ENV{HOME}/100ask_imx6ull-sdk/Buildroot_2020.02.x/output/host"
+    CACHE PATH "Buildroot output/host")
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES SAFE_BUILDROOT_HOST)
+set(BR_HOST "${SAFE_BUILDROOT_HOST}")
 set(SYSROOT  ${BR_HOST}/arm-buildroot-linux-gnueabihf/sysroot)
 
 set(CMAKE_C_COMPILER   ${BR_HOST}/bin/arm-buildroot-linux-gnueabihf-gcc)

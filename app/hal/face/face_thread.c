@@ -1,33 +1,4 @@
-/**
- * @file face_thread.c
- * face 线程实现（Sprint3 步骤 3b，规约 §3.4 / §3.3 / §5.19）。
- *
- * 职责：单线程 poll() 收敛两路节拍不同的 IO。
- *   - V4L2 video fd：可读 -> 取最新帧 -> YUYV->RGB565（转换在 camera 后端内完成）
- *     -> 拷贝进双帧缓冲发布（新帧覆盖旧帧，满则丢最旧，绝不阻塞采集）；
- *   - FM225 UART fd（3c 已接入）：可读 -> 读走字节 -> backend_fm225 的
- *     fm225_backend_feed() 喂协议状态机 -> 帧回调 emit -> event_bus_post 交主线程。
- *
- * 线程交接：
- *   - 预览帧：写双帧缓冲，主线程 page_face 经 face_thread_get_preview() 取最新；
- *   - 识别结果：经 event_bus_post(EV_FACE_EVENT) 交主线程（3c 接入；本步无识别源）；
- *   - 全程不碰 LVGL（§3.1）。
- *
- * 退出顺序（§3.2 / b5）：STREAMOFF 停流 -> close(fd) -> pthread_join。
- *   一把 io 锁把「采集临界区」与「request_stop 静默」串起来：request_stop 先置退出标志，
- *   再 STREAMOFF 唤醒 poll，然后取 io 锁再放开，保证返回时已无在途采集读到 mmap 缓冲，
- *   之后主线程关 fd（hal_camera_deinit）才安全，最后 join 回收线程，避免 DQBUF 卡住。
- *
- * 后端驱动去向（b3 取简）：hal_face_tick 仍留在主线程（app_tick_fast）。
- *   理由：后端 tick（fake 计时 / enroll 超时）读写 face_service 内部状态，且与主线程的
- *   inject/enroll/delete 控制路径共享；移入本线程需给 face_service 全面加锁却无功能收益。
- *   本步只把「相机采集 + 格式转换」这一真正的重活从主线程搬到本线程——b3 验收要求
- *   「主线程不再做帧转换」，已由 page_face 改读本线程缓冲满足。3c 实现 FM225 协议时，
- *   串口字节由本线程 poll 唤醒后经后端 feed 接口驱动状态机，识别结果走 event_bus_post。
- *
- * 线程同步：退出标志用 volatile 轮询（跨线程仅此一个标量，其余共享状态一律走互斥量），
- *   采集临界区与关 fd 的次序由 io 锁保证；双帧缓冲由 fb 锁保证。
- */
+/* 采集线程轮询 FM225 串口和可选视频设备，结果通过事件总线交给主线程。 */
 
 #include "platform/thread_util.h"      /* ★ 必须第一个 include：它要在 <pthread.h> 前定义 _GNU_SOURCE */
 
