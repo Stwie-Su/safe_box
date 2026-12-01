@@ -80,7 +80,7 @@ static void check_path(cfg_report_t * r, const char * field, const char * path,
         add_issue(r, sev, field, false, degradable, 0, rule);
         return;
     }
-    if(want_write && access(path, W_OK) != 0) {
+    if(access(path, want_write ? W_OK : R_OK) != 0 || (!want_dir && !S_ISREG(st.st_mode))) {
         add_issue(r, sev, field, false, degradable, 0, rule);
     }
 }
@@ -138,40 +138,24 @@ void app_config_validate(const app_config_t * cfg, cfg_report_t * out)
                   "给了 mqtt_pass 却没有 mqtt_user");
     }
 
-    /* ---- 4. TLS 组合约束（失败闭合：宁可连不上，不可「以为加密其实明文」） ---- */
-    if(cfg->mqtt_tls) {
-#if !defined(SAFE_FEATURE_TLS)
-        /* 构建时没编 TLS，运行期却要求 TLS：连接会失败（mqtt_client 的失败闭合）。
-         * 这里提前报出来，避免运维在「远程连不上」上绕圈。可降级 = 关远程通道。 */
-        add_issue(out, CFG_SEV_FATAL, "mqtt_tls", false, true, 0,
-                  "要求 TLS，但本构建未启用 TLS（需 -DSAFE_FEATURE_MQTT_TLS=ON）");
+    if (cfg->mqtt_enabled && cfg->mqtt_tls) {
+#ifdef SAFE_FEATURE_TLS
+        check_path(out, "mqtt_ca_file", cfg->mqtt_ca_file, false, false,
+                   CFG_SEV_FATAL, true, "必须提供可读的 CA 文件");
+        if (!cfg->mqtt_user[0] || !cfg->mqtt_pass[0]) {
+            add_issue(out, CFG_SEV_FATAL, "mqtt_credentials", false, true, 0,
+                      "TLS 通道要求用户名和密码");
+        }
 #else
-        if(cfg->mqtt_tls_verify) {
-            check_path(out, "mqtt_ca_file", cfg->mqtt_ca_file, false, false,
-                       CFG_SEV_FATAL, true,
-                       "校验服务端证书时必须提供可读的 CA 文件");
-        }
-        bool has_cert = cfg->mqtt_cert_file[0] != '\0';
-        bool has_key  = cfg->mqtt_key_file[0]  != '\0';
-        if(has_cert != has_key) {
-            add_issue(out, CFG_SEV_FATAL, "mqtt_cert_file", false, true, 0,
-                      "客户端证书与私钥必须成对提供");
-        }
-        else if(has_cert) {
-            check_path(out, "mqtt_cert_file", cfg->mqtt_cert_file, false, false,
-                       CFG_SEV_FATAL, true, "客户端证书必须可读");
-            check_path(out, "mqtt_key_file", cfg->mqtt_key_file, false, false,
-                       CFG_SEV_FATAL, true, "客户端私钥必须可读");
-        }
+        add_issue(out, CFG_SEV_FATAL, "mqtt_tls", false, true, 0, "此构建未启用 TLS");
 #endif
-    }
-    else {
-        /* 没开 TLS 却配了一堆证书：多半是「以为开了」。告警但不阻断。 */
-        if(cfg->mqtt_ca_file[0] != '\0' || cfg->mqtt_cert_file[0] != '\0' ||
-           cfg->mqtt_key_file[0] != '\0') {
-            add_issue(out, CFG_SEV_WARN, "mqtt_tls", false, true, 0,
-                      "配置了证书但 mqtt_tls=false，证书不会生效");
-        }
+    } else if (cfg->mqtt_enabled && cfg->mqtt_host[0] &&
+               strcmp(cfg->mqtt_host, "127.0.0.1") &&
+               strcmp(cfg->mqtt_host, "::1") && strcmp(cfg->mqtt_host, "localhost")) {
+        add_issue(out, CFG_SEV_FATAL, "mqtt_tls", false, true, 0,
+                  "访问局域网 Broker 必须启用 TLS");
+    } else if (!cfg->mqtt_tls && cfg->mqtt_ca_file[0]) {
+        add_issue(out, CFG_SEV_WARN, "mqtt_tls", false, true, 0, "CA 文件需要启用 TLS");
     }
 
     /* ---- 5. 人脸后端名（写错会静默降级成 none，界面像「模组坏了」） ---- */
@@ -246,13 +230,4 @@ int app_config_clamp(app_config_t * cfg)
                 cfg->face_verify_timeout_s, cfg->max_failed, cfg->lock_seconds);
     }
     return n;
-}
-
-bool app_config_strict(void)
-{
-    const char * v = getenv("SAFE_CONFIG_STRICT");
-    /* 缺省严格：生产设备宁可起不来（有日志、有 supervisor 限速），
-     * 也不要带着坏配置静默运行。PC 调试显式设 0。 */
-    if(v == NULL || *v == '\0') return true;
-    return strcmp(v, "0") != 0;
 }

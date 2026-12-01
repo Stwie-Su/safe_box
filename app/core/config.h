@@ -24,8 +24,7 @@ extern "C" {
 #define APP_CFG_MQTT_PATH_MAX   256   /* CA / 证书 / 私钥的文件路径 */
 #define APP_CFG_DATA_DIR_MAX    256
 
-/* 日志最多保留多少条，超了滚动删除。
- * 500 是沿用下来的默认值（行为不变），运行期可用环境变量 SAFE_LOG_MAX 覆盖。 */
+/* 审计查询默认最多返回条数。 */
 #define APP_CFG_LOG_MAX_DEFAULT 500
 
 typedef struct {
@@ -38,25 +37,16 @@ typedef struct {
     int  lock_seconds;          /* 锁多久（秒） */
 
     /* 日志 */
-    int  log_max_entries;       /* 最多保留条数，超了滚动 */
+    int  log_max_entries;       /* 审计查询最多返回条数 */
 
     /* 远程通道 */
     char mqtt_host[APP_CFG_MQTT_HOST_MAX];
     int  mqtt_port;
     bool mqtt_enabled;      /* 关掉时整个远程通道不启动 */
-    /* 连接 broker 用的用户名 / 密码。都为空 = 匿名连接（PC 调试常用）。
-     * 只要填了其中一个，就认为「要求鉴权」，敏感指令只允许鉴权连接执行。 */
     char mqtt_user[APP_CFG_MQTT_USER_MAX];
     char mqtt_pass[APP_CFG_MQTT_PASS_MAX];
-
-    /* MQTT over TLS。默认关闭（明文）。
-     * 注意：开了 TLS 但编译时没编进 mbedTLS，连接会直接失败，不会偷偷退回明文——
-     * 「以为在加密其实是明文」比「连不上」危险得多。 */
-    bool mqtt_tls;               /* true = 走 TLS（端口一般是 8883） */
-    bool mqtt_tls_verify;        /* true = 校验服务端证书（需要给 CA） */
+    bool mqtt_tls;
     char mqtt_ca_file[APP_CFG_MQTT_PATH_MAX];
-    char mqtt_cert_file[APP_CFG_MQTT_PATH_MAX];  /* 双向 TLS 才用；空串 = 不带客户端证书 */
-    char mqtt_key_file[APP_CFG_MQTT_PATH_MAX];
 
     /* 人脸 */
     const char * face_backend;   /* "fm225" / "fake" / "none" */

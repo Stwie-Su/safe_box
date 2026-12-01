@@ -31,7 +31,6 @@ static void make_valid(app_config_t * c, const char * dir)
     c->mqtt_user[0] = '\0';
     c->mqtt_pass[0] = '\0';
     c->mqtt_tls     = false;
-    c->mqtt_tls_verify = false;
     c->face_backend = "none";
     c->data_dir     = dir;
 }
@@ -137,26 +136,15 @@ int main(void)
     c.mqtt_tls     = true;
 #if defined(SAFE_FEATURE_TLS)
     /* 8a. 要求校验但没有 CA → FATAL */
-    c.mqtt_tls_verify = true;
     app_config_validate(&c, &r);
     CHECK(find_issue(&r, "mqtt_ca_file") != NULL);
     CHECK(find_issue(&r, "mqtt_ca_file")->severity == CFG_SEV_FATAL);
     CHECK(r.fatal_blocking == 0);           /* TLS 配错可降级为「关闭远程」 */
 
-    /* 8b. CA 存在但客户端证书缺私钥 → FATAL */
-    char ca[512];
-    snprintf(ca, sizeof(ca), "%s/ca.crt", dir);
-    FILE * f = fopen(ca, "w");
-    CHECK(f != NULL);
-    if(f) fclose(f);
-    snprintf(c.mqtt_ca_file, sizeof(c.mqtt_ca_file), "%s", ca);
-    snprintf(c.mqtt_cert_file, sizeof(c.mqtt_cert_file), "%s/device.crt", dir);
-    app_config_validate(&c, &r);
-    CHECK(find_issue(&r, "mqtt_cert_file") != NULL);
-    CHECK(find_issue(&r, "mqtt_cert_file")->severity == CFG_SEV_FATAL);
+    CHECK(find_issue(&r, "mqtt_credentials") != NULL);
+    CHECK(find_issue(&r, "mqtt_credentials")->severity == CFG_SEV_FATAL);
 #else
     /* 8c. 构建未编 TLS 却要求 TLS → FATAL（提前暴露，而不是等连接失败） */
-    c.mqtt_tls_verify = true;
     app_config_validate(&c, &r);
     CHECK(find_issue(&r, "mqtt_tls") != NULL);
     CHECK(find_issue(&r, "mqtt_tls")->severity == CFG_SEV_FATAL);
@@ -165,7 +153,7 @@ int main(void)
 
     /* 9. 没开 TLS 却配了证书 → WARN（多半是「以为开了」） */
     make_valid(&c, dir);
-    snprintf(c.mqtt_cert_file, sizeof(c.mqtt_cert_file), "%s", "/etc/safe/device.crt");
+    snprintf(c.mqtt_ca_file, sizeof(c.mqtt_ca_file), "%s", "/etc/safe/device.crt");
     app_config_validate(&c, &r);
     CHECK(find_issue(&r, "mqtt_tls") != NULL);
     CHECK(find_issue(&r, "mqtt_tls")->severity == CFG_SEV_WARN);
@@ -191,15 +179,6 @@ int main(void)
     CHECK(r.total >= 8);
     CHECK(r.count <= CFG_MAX_ISSUES);
     CHECK(r.warn_count + r.fatal_count == r.total);
-
-    /* 12. 严格模式缺省为真（生产安全侧）；显式 0 才放宽 */
-    unsetenv("SAFE_CONFIG_STRICT");
-    CHECK(app_config_strict() == true);
-    setenv("SAFE_CONFIG_STRICT", "0", 1);
-    CHECK(app_config_strict() == false);
-    setenv("SAFE_CONFIG_STRICT", "1", 1);
-    CHECK(app_config_strict() == true);
-    unsetenv("SAFE_CONFIG_STRICT");
 
     /* 13. 入参为 NULL 不崩 */
     app_config_validate(NULL, &r);

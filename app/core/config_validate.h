@@ -61,12 +61,7 @@ void app_config_report(const cfg_report_t * r);
  * 只改内存里的这份快照；users.json 里的真实策略由 store 读盘时自己钳制。 */
 int app_config_clamp(app_config_t * cfg);
 
-/* 读环境变量 SAFE_CONFIG_STRICT，没设时默认 true（往安全的一侧靠）。 */
-bool app_config_strict(void);
-
-/* 字段合法范围（唯一来源，测试也用它，避免两处写两个数）。
- * 日志下限取 1 而不是 50：条数只影响磁盘占用，不涉及安全；
- * 测试和排障会用 SAFE_LOG_MAX=3 这种小值验证滚动，钳到 50 会把测试语义改掉。 */
+/* 审计查询条数和认证策略的合法范围。 */
 #define CFG_LOG_MAX_MIN          1
 #define CFG_LOG_MAX_MAX          100000
 #define CFG_FACE_OTP_MIN         1

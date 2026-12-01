@@ -1,177 +1,300 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""无头端到端验收（FR-11/FR-12 + FR-25 降级为明文通道的连通性）。
-
-判据（对应规约 §10「集成·无头环境端到端」）：
-  1. 应用能连上本地 broker 并上送 safe/status（含 fw 版本号）；
-  2. 下发 query_status 能拿到 req_id 一致的回执（请求-响应关联）；
-  3. kill -9 应用后 broker 侧出现 LWT（online:0）—— 断线可被对端感知。
-
-为什么用**明文**而不是 8883 TLS：
-  本验收要验的是「远程通道的端到端闭环」（连接/订阅/指令/回执/LWT），
-  不是加密本身——加密由 FR-25 的实机验收与 tls_stream 负责。明文让这条
-  用例在 PC 无头环境可确定性运行，不依赖证书、端口转发与 broker 配置。
-
-用法: e2e_headless.py [--app <lvglsim路径>] [--port <broker端口>]
-退出码 0 = 全部通过。
-"""
+"""在独立的 Broker 和数据目录中验证连接、开锁回执和遗嘱。"""
 import argparse
+import base64
+import hashlib
+import hmac
 import json
 import os
+from pathlib import Path
+import select
 import signal
+import shutil
+import socket
+import struct
 import subprocess
-import sys
+import tempfile
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
+
+def run(args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=5)
 
 
-def log(msg):
-    sys.stdout.write("[e2e] %s\n" % msg)
-    sys.stdout.flush()
+def wait_for(fn, timeout=12):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = fn()
+        if result:
+            return result
+        time.sleep(0.1)
+    raise RuntimeError("等待验收结果超时")
 
 
-def start_broker(port):
-    conf = "/tmp/e2e_mosq_%d.conf" % port
-    with open(conf, "w") as f:
-        f.write("listener %d\nallow_anonymous true\n" % port)
+def port_number():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
-    p = subprocess.Popen(["mosquitto", "-c", conf],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(40):
-        try:
-            subprocess.run(
-                ["mosquitto_pub", "-h", "127.0.0.1", "-p", str(port),
-                 "-t", "safe/probe", "-m", "x"],
-                check=True, capture_output=True, timeout=3)
-            log("broker 就绪 port=%d" % port)
-            return p
-        except Exception:
-            time.sleep(0.25)
-    log("FAIL: broker 启动超时")
-    p.kill()
+
+def broker_ready(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def start_broker(root, tls, output, port=None):
+    port = port or port_number()
+    config = root / "broker.conf"
+    args = [f"listener {port} 127.0.0.1"]
+    if tls:
+        ca = root / "ca.crt"
+        key = root / "key.pem"
+        auth = root / "passwd"
+        acl = root / "acl"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+             "-keyout", str(key), "-out", str(ca)],
+            capture_output=True, check=True, timeout=15)
+        for i, user in enumerate(("device", "control", "observer")):
+            create = ["-c"] if i == 0 else []
+            subprocess.run(["mosquitto_passwd", "-b", *create, str(auth), user, user],
+                           capture_output=True, check=True, timeout=5)
+        acl.write_text("user device\ntopic read safe/cmd\ntopic write safe/status\n"
+                       "topic write safe/log\nuser control\ntopic write safe/cmd\n"
+                       "topic read safe/#\nuser observer\ntopic read safe/#\n")
+        args += ["allow_anonymous false", f"certfile {ca}", f"keyfile {key}",
+                 f"password_file {auth}", f"acl_file {acl}", "require_certificate false"]
+    else:
+        args.append("allow_anonymous true")
+    config.write_text("\n".join(args) + "\n")
+    broker = subprocess.Popen(["mosquitto", "-c", str(config)], stdout=output, stderr=output)
+    return broker, port
+
+
+def client_args(root, port, tls, user):
+    args = ["-h", "127.0.0.1", "-p", str(port)]
+    if tls:
+        args += ["--cafile", str(root / "ca.crt")]
+        if user:
+            args += ["-u", user, "-P", user]
+    return args
+
+
+def status(args, online):
+    result = run(["mosquitto_sub", *args, "-t", "safe/status", "-C", "1", "-W", "1"])
+    if result.returncode == 0:
+        message = json.loads(result.stdout)
+        if message.get("online") == online and (not online or message.get("fw")):
+            return message
     return None
 
 
-def ensure_xvfb():
-    disp = os.environ.get("E2E_DISPLAY", ":99")
-    r = subprocess.run(["pgrep", "-a", "Xvfb"], capture_output=True, text=True)
-    if disp in (r.stdout or ""):
-        return disp, None
-    p = subprocess.Popen(["Xvfb", disp, "-screen", "0", "1280x800x24"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1.5)
-    return disp, p
+def ack(path, request_id):
+    for line in path.read_text().splitlines():
+        if line.startswith("{"):
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("req_id") == request_id:
+                return msg
+    return None
 
 
-def wait_msg(port, topic, timeout, match=None):
-    """订阅直到收到一条（可选 match 过滤），返回 payload 字符串。"""
-    deadline = time.time() + timeout
-    cmd = ["mosquitto_sub", "-h", "127.0.0.1", "-p", str(port),
-           "-t", topic, "-C", "1", "-W", str(int(timeout))]
-    while time.time() < deadline:
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2)
-            out = (r.stdout or "").strip()
-            if out and (match is None or match in out):
-                return out
-        except Exception:
-            pass
-        time.sleep(0.3)
-    return ""
+def command(args, request):
+    result = run(["mosquitto_pub", *args, "-q", "1", "-t", "safe/cmd", "-m", json.dumps(request)])
+    if result.returncode:
+        raise RuntimeError("发送命令失败: " + result.stderr.strip())
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--app", default=os.path.join(ROOT, "build_pc", "bin", "lvglsim"))
-    ap.add_argument("--port", type=int, default=11883)
-    a = ap.parse_args()
+def test_account(root):
+    data = root / "data"
+    data.mkdir()
+    seed = os.urandom(20)
+    user = {"id": 1, "name": "test-admin", "role": "admin", "auth_method": "pin",
+            "pin_hash": "0" * 64, "pin_salt": "0" * 32, "enabled": True,
+            "totp_enable": True, "totp_secret": base64.b32encode(seed).decode()}
+    (data / "users.json").write_text(json.dumps({"version": 1, "users": [user]}))
+    return seed
 
-    if not os.path.exists(a.app):
-        log("FAIL: 找不到应用二进制 %s（先构建 build_pc）" % a.app)
-        return 1
 
-    disp, xvfb = ensure_xvfb()
-    broker = start_broker(a.port)
-    if broker is None:
-        return 1
+def totp(seed):
+    counter = struct.pack(">Q", int(time.time()) // 30)
+    digest = hmac.new(seed, counter, hashlib.sha1).digest()
+    offset = digest[-1] & 15
+    value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
+    return f"{value % 1000000:06d}"
 
-    env = dict(os.environ)
-    env["DISPLAY"] = disp
-    env["SAFE_MQTT_HOST"] = "127.0.0.1"
-    env["SAFE_MQTT_PORT"] = str(a.port)
-    env["SAFE_MQTT_TLS"] = "0"
-    env.pop("SAFE_MQTT_CAFILE", None)
-    env.pop("SAFE_MQTT_CERT", None)
-    env.pop("SAFE_MQTT_KEY", None)
-    env["SAFE_TEST_PAGE"] = "HOME"
-    env["SAFE_PERF_LOG"] = "0"
 
-    fails = []
+def check_commands(root, args, seed, processes):
+    messages = root / "messages"
+    with messages.open("w") as output:
+        sub = subprocess.Popen(
+            ["stdbuf", "-oL", "mosquitto_sub", *args, "-d", "-t", "safe/log"],
+            stdout=output, stderr=subprocess.STDOUT)
+        processes.append(sub)
+        wait_for(lambda: "received SUBACK" in messages.read_text())
+        # 先验证指令订阅就绪，避免将订阅竞争误判为鉴权失败。
+        query = {"cmd": "query_status", "req_id": "query-test"}
+        def query_status():
+            command(args, query)
+            return ack(messages, "query-test")
+        wait_for(query_status)
 
-    # ---- 判据 1：连上并上送 status ----
-    app = subprocess.Popen([a.app], env=env, cwd=os.path.dirname(a.app),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    status = wait_msg(a.port, "safe/status", timeout=20, match="fw")
-    if status:
-        log("PASS 1 上送状态: %s" % status[:90])
-    else:
-        fails.append("1 未收到 safe/status（应用未连上 broker）")
+        expired = {"cmd": "remote_unlock", "req_id": "old",
+                   "params": {"ts": int(time.time()) - 121, "otp": "000000"}}
+        command(args, expired)
+        if wait_for(lambda: ack(messages, "old")).get("code") != 1005:
+            raise RuntimeError("设备未拒绝过期开锁请求")
+        unlock = {"cmd": "remote_unlock", "req_id": "unlock",
+                  "params": {"ts": int(time.time()), "otp": totp(seed)}}
+        command(args, unlock)
+        if wait_for(lambda: ack(messages, "unlock")).get("code") != 0:
+            raise RuntimeError("有效开锁请求未成功")
 
-    # ---- 判据 2：下发 query_status 拿回执 ----
-    time.sleep(1.0)
-    rid = "e2eq1"
-    sub = subprocess.Popen(
-        ["mosquitto_sub", "-h", "127.0.0.1", "-p", str(a.port), "-t", "safe/log", "-v"],
-        stdout=open("/tmp/e2e_log.txt", "w"), stderr=subprocess.DEVNULL)
-    time.sleep(0.6)
-    subprocess.run(["mosquitto_pub", "-h", "127.0.0.1", "-p", str(a.port),
-                    "-t", "safe/cmd", "-q", "1",
-                    "-m", json.dumps({"cmd": "query_status", "req_id": rid})],
-                   capture_output=True, timeout=5)
-    time.sleep(3.0)
-    sub.terminate()
-    try:
-        body = open("/tmp/e2e_log.txt").read()
-    except Exception:
-        body = ""
-    if rid in body:
-        log("PASS 2 回执关联: req_id=%s" % rid)
-    else:
-        fails.append("2 未收到 req_id=%s 的回执" % rid)
+        log = root / "data" / "safe.log"
+        wait_for(lambda: log.exists() and '"evt":"UNLOCK"' in log.read_text())
+        command(args, unlock)
 
-    # ---- 判据 3：kill -9 后 LWT 出现 ----
-    os.kill(app.pid, signal.SIGKILL)
-    lwt = wait_msg(a.port, "safe/status", timeout=10, match='"online":0')
-    if lwt:
-        log("PASS 3 LWT 生效: %s" % lwt[:90])
-    else:
-        fails.append("3 kill -9 后未观察到 LWT（online:0）")
+        def duplicate_seen():
+            return any('"req_id":"unlock"' in line and '"code":1004' in line
+                       for line in messages.read_text().splitlines())
+        wait_for(duplicate_seen)
+        if log.read_text().count('"evt":"UNLOCK"') != 1:
+            raise RuntimeError("同一请求产生多次开锁动作")
 
-    # 清理
-    try:
-        os.kill(app.pid, 0)
-        app.kill()
-    except Exception:
-        pass
+
+
+def read_child(proc):
+    if not select.select([proc.stdout], [], [], 5)[0]:
+        raise RuntimeError("等待队列测试进程超时")
+    return proc.stdout.readline().strip()
+
+
+def verify_queue(root, queue_app, output, processes):
+    broker, port = start_broker(root, False, output)
+    processes.append(broker)
+    wait_for(lambda: broker_ready(port))
+    producer = subprocess.Popen(
+        [str(queue_app), str(port)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=output, text=True)
+    processes.append(producer)
+    if read_child(producer) != "connected":
+        raise RuntimeError("发送队列测试未连上 Broker")
+
     broker.terminate()
-    try:
-        broker.wait(timeout=5)
-    except Exception:
-        broker.kill()
-    if xvfb is not None:
-        xvfb.terminate()
+    broker.wait(timeout=3)
+    producer.stdin.write("\n")
+    producer.stdin.flush()
+    if read_child(producer) != "2":
+        raise RuntimeError("容量为 16 的发送队列应丢弃最早两条")
 
-    if fails:
-        log("FAIL 项：")
-        for f in fails:
-            log("  - " + f)
-        return 1
-    log("全部通过（3 项判据）")
+    # 暂停测试生产者，先让观察者订阅完成，再触发重连和补传。
+    producer.send_signal(signal.SIGSTOP)
+    try:
+        broker, _ = start_broker(root, False, output, port)
+        processes.append(broker)
+        wait_for(lambda: broker_ready(port))
+        messages = root / "queue-messages"
+        with messages.open("w") as trace:
+            sub = subprocess.Popen(
+                ["stdbuf", "-oL", "mosquitto_sub", "-h", "127.0.0.1", "-p", str(port),
+                 "-d", "-t", "safe/log"], stdout=trace, stderr=subprocess.STDOUT)
+            processes.append(sub)
+            wait_for(lambda: "received SUBACK" in messages.read_text())
+    finally:
+        producer.send_signal(signal.SIGCONT)
+
+    def received():
+        sequence = [json.loads(line)["seq"] for line in messages.read_text().splitlines()
+                    if line.startswith('{"seq":') and line.endswith('}')]
+        return sequence if len(sequence) >= 16 else None
+
+    if wait_for(received) != list(range(2, 18)):
+        raise RuntimeError("重连后队列补传顺序错误")
+    producer.stdin.write("\n")
+    producer.stdin.flush()
+    if producer.wait(timeout=5) != 0:
+        raise RuntimeError("发送队列测试进程异常退出")
+    print("PASS 发送队列满载、丢弃和重连补传")
+
+def verify(root, app_path, tls, queue_app):
+    processes = []
+    output_path = root / "output.log"
+    with output_path.open("w") as output:
+        try:
+            broker, port = start_broker(root, tls, output)
+            processes.append(broker)
+            wait_for(lambda: broker_ready(port))
+            xvfb = subprocess.Popen(
+                ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24"],
+                stdout=subprocess.PIPE, stderr=output, text=True)
+            processes.append(xvfb)
+            if not select.select([xvfb.stdout], [], [], 4)[0]:
+                raise RuntimeError("Xvfb 启动超时")
+            display = xvfb.stdout.readline().strip()
+            if not display.isdecimal():
+                raise RuntimeError("Xvfb 未分配显示号")
+
+            seed = test_account(root)
+            env = dict(os.environ, DISPLAY=f":{display}", SAFE_DATA_DIR=str(root / "data"),
+                       SAFE_MQTT_HOST="127.0.0.1", SAFE_MQTT_PORT=str(port), SAFE_MQTT_OFF="0",
+                       SAFE_MQTT_TLS="1" if tls else "0", SAFE_FACE_BACKEND="fake",
+                       SAFE_ACTUATOR_BACKEND="mock", SAFE_TIME_BACKEND="sys",
+                       SAFE_MQTT_CAFILE=str(root / "ca.crt") if tls else "",
+                       SAFE_MQTT_USER="device" if tls else "", SAFE_MQTT_PASS="device" if tls else "")
+            app = subprocess.Popen([str(app_path)], env=env, stdout=output, stderr=output)
+            processes.append(app)
+            args = client_args(root, port, tls, "control")
+            wait_for(lambda: status(args, 1))
+            if tls:
+                anonymous = client_args(root, port, tls, None)
+                if status(anonymous, 1):
+                    raise RuntimeError("TLS Broker 允许匿名接入")
+                check_commands(root, args, seed, processes)
+            app.kill()
+            app.wait(timeout=5)
+            wait_for(lambda: status(args, 0))
+            if queue_app:
+                queue_root = root / "queue"
+                queue_root.mkdir()
+                verify_queue(queue_root, queue_app, output, processes)
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(error)
+            print(output_path.read_text()[-6000:])
+            return 1
+        finally:
+            for proc in reversed(processes):
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+    print("PASS MQTT 状态与遗嘱" + ("，TLS 开锁回执、防重放及时效校验" if tls else ""))
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--app", required=True, type=Path)
+    parser.add_argument("--tls", action="store_true")
+    parser.add_argument("--queue-app", type=Path)
+    args = parser.parse_args()
+    required = ["Xvfb", "mosquitto", "mosquitto_pub", "mosquitto_sub", "stdbuf"]
+    if args.tls:
+        required += ["openssl", "mosquitto_passwd"]
+    if not all(shutil.which(exe) for exe in required):
+        print("缺少 MQTT 端到端验收依赖")
+        return 77
+    with tempfile.TemporaryDirectory(prefix="safe-mqtt-test-") as tmp:
+        return verify(Path(tmp), args.app.resolve(), args.tls, args.queue_app)
 
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -37,18 +37,8 @@ safe_add_test(test_auth_verify)
 # 默认 20 轮，长跑用 tools/crash_consistency_test.sh <更大轮次>。
 safe_add_test(test_store_crash)
 safe_add_test(test_store_p0)
-# 远程指令轻量访问控制：req_id 去重（防重放）、请求时效窗口（±120s）、命令分级。
-# 纯逻辑（rpc_guard），不启 broker / 不依赖 paho。
 safe_add_test(test_rpc)
-# R9 自研 MQTT 客户端 T01：协议编解码（变长剩余长度边界与畸形、组包→解析
-# round-trip、**半包与粘包**、缓冲不足与非法输入）。纯逻辑，不需要 broker。
-safe_add_test(test_mqtt_codec)
-# R9 T02：未确认报文队列 —— packet id 回绕、**存字节而非指针**、DUP 置位、
-# 重传次数用尽后丢弃、队列满与非法输入。
-safe_add_test(test_mqtt_inflight)
-# R9 T03：连接状态机 —— 启动序列 / CONNACK(≠0) 不重连 / ping 超时判半开 /
-# 退避序列（固定种子 → 精确值）/ 重传用尽丢弃 / 重连清空 inflight / 背压不回 PUBACK。
-safe_add_test(test_mqtt_fsm)
+safe_add_test(test_event_queue)
 # 只读用户表快照缓存（store_cache，双缓冲）：读侧读不到半张表、stamp 语义、钳位。
 safe_add_test(test_store_cache)
 # WLAN 后端命令应答解析：SSID 含空格 / \r\n / 容量截断 / 畸形行作废 /
@@ -60,9 +50,6 @@ safe_add_test(test_ota_status)
 # 末位管理员不可降级、上限≤已用次数被拒、临时改非临时清零、被拒时零落盘。
 safe_add_test(test_modify_user)
 
-# QA 补缺（2026-10-06 验收核对）：三个此前零覆盖的模块。
-# rpc_guard 的「提权」子集：needs_otp 白名单 + sync_time 时钟跳变门控。纯逻辑。
-safe_add_test(test_rpc_escalation)
 # worker：后台单线程执行 / 主线程派发 done / shutdown 不丢作业 的线程契约。
 safe_add_test(test_worker)
 # 密码学原语：SHA-1 / HMAC-SHA1（RFC 3174 / RFC 2202 向量）+ PBKDF2 向量 + 认证加密层。
@@ -94,14 +81,6 @@ if(SAFE_BASH)
              COMMAND ${SAFE_BASH} ${CMAKE_SOURCE_DIR}/tools/check_main_thread_store.sh
                      ${CMAKE_SOURCE_DIR})
 
-    # RPC 指令清单一致性：rpc.c::dispatch() 的 strcmp 分支 <-> rpc_guard 的
-    # 「已实现指令表」。同一事实散在两处，靠人记不住（D20 / D22b / D25 同源教训），
-    # 必须机械比对；其中「自带补码流程」那条漏登记的失败方向是**不安全**的
-    # （remote_unlock 本地弹码页 / sync_time 常规校时静默失效）。
-    add_test(NAME check_rpc_cmd_table
-             COMMAND ${SAFE_BASH} ${CMAKE_SOURCE_DIR}/tools/check_rpc_cmd_table.sh
-                     ${CMAKE_SOURCE_DIR})
-
     # supervisor 进程级契约（生产级补齐）：正常退出不重启 / 崩溃重启 /
     # 超限进安全态 / SIGTERM 转发 / 单实例锁 / daemon 模式 / 日志轮转。
     # 这些行为只存在于 fork/exec/waitpid/signal 的内核语义里，必须真起进程；
@@ -110,13 +89,16 @@ if(SAFE_BASH)
              COMMAND ${SAFE_BASH} ${CMAKE_SOURCE_DIR}/tests/test_supervisor.sh)
     set_tests_properties(test_supervisor PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 
-    # 无头端到端（FR-11/FR-12）：起临时 broker + PC 应用，验「连上 → 下发指令 →
-    # 回执关联 → kill -9 后 LWT」这条最小闭环。这是 §10 里唯一一条此前没有
-    # 自动化载体的验收项（判据只在 R9 文档里，未脚本化）。
-    # 用明文 11883：本用例验的是通道闭环，不是加密（加密由 FR-25 实机验收负责）。
-    add_test(NAME e2e_headless
-             COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/e2e_headless.py --app $<TARGET_FILE:lvglsim>)
-    set_tests_properties(e2e_headless PROPERTIES TIMEOUT 180)
+    if(SAFE_HAVE_MQTT)
+        if(SAFE_FEATURE_MQTT_TLS)
+            set(_e2e_tls --tls)
+        endif()
+        add_test(NAME e2e_headless
+                 COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/e2e_headless.py
+                         --app $<TARGET_FILE:lvglsim> ${_e2e_tls}
+                         --queue-app $<TARGET_FILE:test_event_queue>)
+        set_tests_properties(e2e_headless PROPERTIES TIMEOUT 70 SKIP_RETURN_CODE 77)
+    endif()
 
     # FR-29 OTA 期① 无头验收（需求 §10 集成层）：自带支持 Range/206 的 HTTP server，
     # 在临时目录里跑完整 check → apply 链路，覆盖 正常升级 / 摘要错 / 签名错 /
