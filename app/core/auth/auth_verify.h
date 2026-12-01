@@ -36,16 +36,14 @@ typedef enum {
     UNLOCK_LOCKED       /* 所有启用用户都在锁定中 */
 } unlock_result_t;
 
-/* 主页键盘开锁：只要匹配到任一「启用且未锁定」的用户就算通过，用户名写进 out_user。
- * 是否接受虚位密码由安全策略决定。 */
+/* 精确校验启用且未锁定的账户 PIN。 */
 unlock_result_t auth_verify_pin(const char *pin, char *out_user, size_t user_cap);
 
-/* 同上，但由调用方决定这次允不允许虚位密码（远程开锁等场景用）。 */
+/* 兼容旧调用，所有 PIN 均按精确匹配校验。 */
 unlock_result_t auth_verify_pin_ex(const char *pin, char *out_user, size_t user_cap,
                                       bool allow_virtual);
 
-/* 管理员二次确认用的 PIN 校验：**必须精确匹配**，不认虚位密码。
- * 敏感操作（改密码、进设置）用这个，不要用上面的。 */
+/* 仅校验启用且未锁定的管理员 PIN。 */
 unlock_result_t auth_verify_admin_pin(const char *pin, char *out_user, size_t user_cap);
 
 /* 校验指定用户的动态码（允许前后各一个时间片，防止手机和板子差几秒；同一时间片只能用一次）。 */
@@ -58,6 +56,7 @@ auth_result_t auth_verify_totp_any(const char *code, char *out_user, size_t user
 
 /* 管理员动态码二次确认（敏感操作 / 远程开锁强制要求）。 */
 auth_result_t auth_admin_verify_totp(const char *code);
+auth_result_t auth_admin_verify_totp_user(const char *code, char *out_user, size_t user_cap);
 
 /* 现在有没有启用中的用户在锁定状态。 */
 bool auth_is_locked(void);

@@ -1,15 +1,4 @@
-/**
- * @file test_auth_verify.c
- * 解锁后端用例（需求 v1.9）：
- *   - FR-18 虚位密码：前后加扰通过 / 中间插入被拒 / 超过 12 位被拒 / 开关关闭时不生效；
- *   - H1 回归：策略 pin_max_len 被手改成 >12 时，读盘钳制 + 超长输入安全拒绝（防栈越界）；
- *   - §5.5 边界：管理员二次确认恒为精确匹配，不吃虚位；
- *   - FR-9 临时授权：PIN 通道命中已过期 / 次数用尽的临时用户 → 拒绝并自动删除；
- *   - FR-3 动态码：用户 TOTP / 身份未定 TOTP / 管理员 TOTP / 一码一用防重放；
- *   - 策略开关持久化：virtual_pin_enable 改完能落盘、重启（重新读盘）后仍在。
- *
- * 不依赖 LVGL，数据落在独立临时目录。
- */
+/* 精确 PIN、管理员权限和动态码防重放回归。 */
 #include "test_util.h"
 
 #include <stdio.h>
@@ -118,87 +107,16 @@ int main(void)
     CHECK(who[0] == '\0');
     clear_fail_counters();
 
-    /* ---------- 2. FR-18 虚位密码：前后加扰应当通过 ---------- */
-    who[0] = '\0';
-    CHECK(auth_verify_pin("992345", who, sizeof(who)) == UNLOCK_OK);   /* 前缀干扰 */
-    CHECK(strcmp(who, "alice") == 0);
-
-    who[0] = '\0';
-    CHECK(auth_verify_pin("234500", who, sizeof(who)) == UNLOCK_OK);   /* 后缀干扰 */
-    CHECK(strcmp(who, "alice") == 0);
-
-    who[0] = '\0';
-    CHECK(auth_verify_pin("11234599", who, sizeof(who)) == UNLOCK_OK); /* 前后都有 */
-    CHECK(strcmp(who, "alice") == 0);
-
-    who[0] = '\0';
-    CHECK(auth_verify_pin("234500000", who, sizeof(who)) == UNLOCK_OK);/* 9 位：超 pin_max_len */
-    CHECK(strcmp(who, "alice") == 0);
-
-    /* ---------- 3. FR-18：中间插入干扰位 → PIN 不再连续出现 → 拒绝 ---------- */
-    CHECK(auth_verify_pin("23945", NULL, 0) == UNLOCK_FAIL);
-    clear_fail_counters();
-    CHECK(auth_verify_pin("23459", NULL, 0) == UNLOCK_OK);   /* 对照：加在尾部算后缀干扰 */
-    clear_fail_counters();
-
-    /* ---------- 4. FR-18：超过 12 位不受理（v1.9：上限由 20 收紧为 12） ---------- */
-    {
-        char over[32];
-        memset(over, '0', sizeof(over));
-        /* 8 个前导 0 + "2345" = 12 位（上限内）→ 通过 */
-        strcpy(over + 8, "2345");
-        CHECK(strlen(over) == 12);
-        CHECK(auth_verify_pin(over, NULL, 0) == UNLOCK_OK);
-
-        /* 9 个前导 0 + "2345" = 13 位（超限）→ 拒绝 */
-        memset(over, '0', sizeof(over));
-        strcpy(over + 9, "2345");
-        over[13] = '\0';
-        CHECK(strlen(over) == 13);
-        CHECK(auth_verify_pin(over, NULL, 0) == UNLOCK_FAIL);
-        clear_fail_counters();
-    }
-
-    /* ---------- 5. 不含正确 PIN 的长串 → 拒绝 ---------- */
-    CHECK(auth_verify_pin("1111111111", NULL, 0) == UNLOCK_FAIL);
-    clear_fail_counters();
-
-    /* ---------- 6. 开关关闭 → 虚位失效，精确 PIN 仍可用 ---------- */
-    user_policy_set_virtual_pin(false);
-    CHECK(user_policy()->virtual_pin_enable == false);
-    {
-        /* 强制重新读盘（load_users 会把 policy 同步回内存）：验证开关真的落盘了。
-         * 修前 store.c 只写不读，这里会退回 true —— 即管理员改的开关重启即丢。 */
-        safe_user_t * us = NULL;
-        int n = 0;
-        CHECK(user_load_all(&us, &n) == 0);
-        user_list_free(us);
-        CHECK(user_policy()->virtual_pin_enable == false);
-    }
-    CHECK(auth_verify_pin("992345", NULL, 0) == UNLOCK_FAIL);
-    clear_fail_counters();
-    CHECK(auth_verify_pin("234500000", NULL, 0) == UNLOCK_FAIL);
-    clear_fail_counters();
-    CHECK(auth_verify_pin("2345", NULL, 0) == UNLOCK_OK);      /* 精确匹配不受影响 */
-
-    /* ---------- 7. §5.5：管理员二次确认恒为精确匹配，不受虚位开关影响 ---------- */
-    /* 此时开关为 false：精确通过、虚位串被拒 */
-    who[0] = '\0';
-    CHECK(auth_verify_admin_pin("123456", who, sizeof(who)) == UNLOCK_OK);
-    CHECK(strcmp(who, "admin") == 0);
-    CHECK(auth_verify_admin_pin("12345600", NULL, 0) == UNLOCK_FAIL);
-    clear_fail_counters();
-
-    /* 打开虚位后再验一次：管理员路径**依然**不接受虚位 */
+    /* 历史策略开关不得使干扰位通过。 */
     user_policy_set_virtual_pin(true);
-    CHECK(user_policy()->virtual_pin_enable == true);
-    who[0] = '\0';
+    CHECK(auth_verify_pin("992345", NULL, 0) == UNLOCK_FAIL);
+    CHECK(auth_verify_pin("234500", NULL, 0) == UNLOCK_FAIL);
+    CHECK(auth_verify_pin("11234599", NULL, 0) == UNLOCK_FAIL);
+    CHECK(auth_verify_pin("12345600", NULL, 0) == UNLOCK_FAIL);
+    CHECK(auth_verify_pin("2345", NULL, 0) == UNLOCK_OK);
+    CHECK(auth_verify_admin_pin("2345", NULL, 0) == UNLOCK_FAIL);
     CHECK(auth_verify_admin_pin("123456", who, sizeof(who)) == UNLOCK_OK);
     CHECK(strcmp(who, "admin") == 0);
-    CHECK(auth_verify_admin_pin("12345600", NULL, 0) == UNLOCK_FAIL);
-    clear_fail_counters();
-    /* 同一串走开锁通道应当通过 —— 证明上面被拒确实来自「通道差异」而非实现没生效 */
-    CHECK(auth_verify_pin("12345600", NULL, 0) == UNLOCK_OK);
 
     /* ---------- 8. FR-9：临时用户过期 → 拒绝并自动删除 ---------- */
     {

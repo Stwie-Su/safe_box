@@ -83,7 +83,8 @@ legacy_case() {
         #   且未登记，门禁会拦下。
         app/core/auth/auth_verify.c::auth_verify_*)      return 0 ;;
         # 同为对外判定接口（原 backend_ 前缀族；v1.7 随文件更名后改为逐个登记）。
-        app/core/auth/auth_verify.c::auth_admin_verify_totp) return 0 ;;
+        app/core/auth/auth_verify.c::auth_admin_verify_totp_user) return 0 ;;
+        app/core/auth/auth_verify.c::verify_pin)             return 0 ;;
         app/core/auth/auth_verify.c::auth_is_locked)         return 0 ;;
         app/core/auth/auth_verify.c::auth_lock_remaining)    return 0 ;;
         # backend 层的内部辅助：只被 auth_verify_pin_ex 调用，与调用方同线程（worker）。

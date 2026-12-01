@@ -1,22 +1,10 @@
-/**
- * @file auth_fsm.h
- * 人脸 / 密码开锁的「大脑」：接收识别结果和按键，决定开不开锁。
- *
- * 处理流程：
- *   人脸结果 → 按原因分流 → 开锁 / 转输动态码 / 拒绝 / 锁定
- *   其中「未匹配」会累计次数：攒够几次转动态码，再攒够几次锁定。
- *
- * 调用关系：
- *   - 主线程每 100ms 调 auth_fsm_tick()，由它推进超时、检查人脸结果；
- *   - 界面调 auth_fsm_submit_pin() / submit_otp() 提交输入；
- *   - 状态一变就通过 ui_hook 通知界面切页，通过 event_cb 通知日志 / 远程上报。
- *   本模块不包含 LVGL，界面层的东西一律通过回调出去。
- */
+/* 主线程认证状态机。异步校验结果由工作线程完成后派发。 */
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
 
-#include "hal/hal_face.h"   /* face_reason_t */
+#include "core/err.h"
+#include "hal/hal_face.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -62,11 +50,10 @@ int              auth_fsm_lock_remaining(void);
 /* 连续失败次数（界面显示「未匹配（2/3）」用）。 */
 int              auth_fsm_fail_streak(void);
 
-/* 注入一次人脸识别结果（由人脸模块的轮询结果转过来）。 */
+/* 单元测试注入结果。实际模组结果包含绑定名称。 */
 void auth_fsm_submit_face(int32_t face_id, face_reason_t reason);
 
-/* 同上，额外带模组报回来的用户名，用来核对「这张脸是不是真的属于这个人」。
- * mod_name 为空表示模组没给名字（老模板），这时跳过核对，不能判失效。 */
+/* 包含模组返回的绑定名称。空串表示绑定无法验证。 */
 void auth_fsm_submit_face_ex(int32_t face_id, face_reason_t reason, const char * mod_name);
 
 /* 提交一个 PIN。**异步**：马上返回，真正的比对在后台线程做，
@@ -83,8 +70,8 @@ void auth_fsm_submit_otp(const char * code);
 /* 取消动态码，回到待机。 */
 void auth_fsm_cancel_otp(void);
 
-/* 别的通道（远程 / 人脸）开锁成功后统一调这里：动作、日志、界面一次做完。 */
-void auth_fsm_note_unlock(const char * user);
+/* 远程凭据通过后由主线程调用，返回放行判定或执行器结果。 */
+safe_err_t auth_fsm_note_unlock(const char *user);
 
 /* 记一次失败（累计次数，够了就锁定）。 */
 void auth_fsm_note_failure(const char * detail);

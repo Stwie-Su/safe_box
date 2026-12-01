@@ -16,7 +16,18 @@
 #include "core/store/store.h"
 #include "core/support/worker.h"
 #include "hal/hal_time.h"
+#include "hal/hal_actuator.h"
 #include <unistd.h>          /* usleep：驱动 worker 轮询 */
+
+static safe_err_t pulse_result = SAFE_OK;
+static unsigned pulse_count;
+
+safe_err_t hal_actuator_pulse(uint32_t ms)
+{
+    (void)ms;
+    pulse_count++;
+    return pulse_result;
+}
 
 #define TEST_DATA_DIR "/tmp/safe_test_auth"
 
@@ -76,6 +87,7 @@ static void setup_store(void)
 
 static void fsm_reset(void)
 {
+    unlink(TEST_DATA_DIR "/auth-lock");
     auth_fsm_init();
 }
 
@@ -213,6 +225,14 @@ int main(void)
     CHECK(auth_fsm_state() == FSM_UNLOCKED);
     CHECK(auth_fsm_last_reason() == FACE_RES_OK);
 
+    fsm_reset();
+    pulse_result = SAFE_ERR_BUSY;
+    unsigned previous_pulses = pulse_count;
+    CHECK(auth_fsm_note_unlock("alice") == SAFE_ERR_BUSY);
+    CHECK(pulse_count == previous_pulses + 1);
+    CHECK(auth_fsm_state() == FSM_DENY);
+    pulse_result = SAFE_OK;
+
     /* ---- 1.2 NO_MATCH 计数（陌生人脸 -1：只计设备级，不产生用户级锁定）----
      * 1/2 次 DENY，第 3 次（face_otp_after 默认 3）转 WAIT_OTP */
     fsm_reset();
@@ -232,6 +252,12 @@ int main(void)
     CHECK(auth_fsm_state() == FSM_WAIT_OTP);        /* 第 4 次：未达锁定，保持等待动态码 */
     auth_fsm_submit_face(-1, FACE_RES_NO_MATCH);
     CHECK(auth_fsm_state() == FSM_LOCKOUT);         /* 第 5 次：设备级锁定 */
+    auth_fsm_init();
+    CHECK(auth_fsm_state() == FSM_LOCKOUT);
+    CHECK(auth_fsm_lock_remaining() > 0);
+    previous_pulses = pulse_count;
+    CHECK(auth_fsm_note_unlock("alice") == SAFE_ERR_LOCKED);
+    CHECK(pulse_count == previous_pulses);
 
     /* LOCKOUT 期间提交结果被忽略 */
     auth_fsm_submit_face(-1, FACE_RES_OK);
@@ -248,7 +274,7 @@ int main(void)
         CHECK(user_find_by_name("alice", &alice) == 0);
         CHECK(alice.lock_until > (int64_t)hal_time());   /* 用户级锁定生效 */
     }
-    auth_fsm_init();
+    fsm_reset();
     /* alice 已被用户级锁定：动态码校验应跳过她（totp_any），bob 未绑 totp → 失败 */
     auth_fsm_submit_face(-1, FACE_RES_NO_MATCH);
     auth_fsm_submit_face(-1, FACE_RES_NO_MATCH);
@@ -283,6 +309,14 @@ int main(void)
         pump_otp();                                 /* 动态码校验已在 worker 线程 */
         CHECK(auth_fsm_state() == FSM_UNLOCKED);
     }
+
+    /* 后续用例复用 Alice，先清理上一个用例的账户锁定。 */
+    drain_worker_ms(100);
+    safe_user_t alice;
+    CHECK(user_find_by_name("alice", &alice) == 0);
+    alice.lock_until = 0;
+    alice.failed_attempts = 0;
+    CHECK(user_update(&alice) == 0);
 
     /* ---- 1.4 WAIT_OTP 中匹配用户的 OK 帧直接放行（人脸本身即凭据） ---- */
     fsm_reset();
@@ -399,13 +433,13 @@ int main(void)
     auth_fsm_submit_face_ex(12, FACE_RES_OK, "frank");
     CHECK(auth_fsm_state() == FSM_DENY);
 
-    /* 模组未提供名字（NULL / 空串）→ 跳过核对，不误伤历史凭据（旧模板没写名） */
+    /* 实际模组返回空绑定名称时拒绝。 */
     fsm_reset();
     auth_fsm_submit_face(7, FACE_RES_OK);                /* 兼容入口，内部 mod_name=NULL */
     CHECK(auth_fsm_state() == FSM_UNLOCKED);
     fsm_reset();
     auth_fsm_submit_face_ex(7, FACE_RES_OK, "");
-    CHECK(auth_fsm_state() == FSM_UNLOCKED);
+    CHECK(auth_fsm_state() == FSM_DENY);
 
     /* ---- 1.12 单飞：VERIFYING 期间重复提交被忽略 ----
      * 先提交正确 PIN "1234"，随即提交错误 PIN "0000"；第二次必须被忽略，只跑第一次的作业
