@@ -110,7 +110,7 @@ static void post_range(int from, int count)
         job_arg_t * a = (job_arg_t *)malloc(sizeof(*a));
         if (!a) return;
         a->idx = from + i;
-        worker_post(job_fn, a, job_done);
+        if (!worker_try_post(job_fn, a, job_done)) free(a);
     }
 }
 
@@ -120,14 +120,18 @@ int main(void)
     {
         worker_poll();       /* 未 init：done 队列为空，不得崩溃 */
         worker_shutdown();   /* 未 init：幂等返回，不得挂住 */
+        job_arg_t *rejected = malloc(sizeof(*rejected));
+        CHECK(rejected != NULL);
+        CHECK(!worker_try_post(job_fn, rejected, job_done));
+        free(rejected);
         int fn = 0, dn = 0, ff = 0;
         snapshot(&fn, &dn, &ff);
         CHECK(fn == 0 && dn == 0 && ff == 0);
     }
 
     /* ---- 2. init 幂等（重复调用不得起第二个线程） ---- */
-    worker_init();
-    worker_init();
+    CHECK(worker_init());
+    CHECK(worker_init());
 
     /* ---- 3. 顺序性 + 线程归属 ---- */
     reset_counters();

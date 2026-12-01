@@ -147,10 +147,6 @@ static void cred_reconcile_done(void * p)
     cred_recon_job_t * job = (cred_recon_job_t *)p;
     if(job->changed > 0) {
         printf("[recon] 启动对账完成：%d 条孤儿凭据已标记失效\n", job->changed);
-        /* ★ 2026-09-20 起**恢复广播**：EV_USER_CHANGED 现在有订阅者了
-         * （page_users 订阅它重新拉列表）—— 原注释所说的「全工程无订阅者、
-         * 属死代码」已不成立。对账会把孤儿凭据的 face_enable 标为 false，
-         * 用户页上「删人脸 / 录人脸」按钮状态必须跟着变，否则界面与实际不符。 */
         event_bus_publish(EV_USER_CHANGED, NULL);
     }
     free(job);
@@ -158,27 +154,23 @@ static void cred_reconcile_done(void * p)
 
 void cred_reconcile_tick(void)
 {
-    if(s_done) return;                                   /* 只跑一次（幂等） */
+    if (s_done) return;
 
-    /* 一次性取「数量 + 清单」——**必须单次调用**：此前分两次调用（先以
-     * hal_face_module_users(NULL,0) 取 count，再取 ids）之间存在竞态
-     * （QA 复核 低危#4）——首次取完 count 后，face 线程若收到 NOTE READY 会把
-     * s_mod_id_count 复位成 -1，第二次取 ids 即返回 -2 且**不写** job->ids（全 0）；
-     * 于是 job->count >= 0 而 ids 全 0，对账把所有已绑定用户误判成孤儿、整片标失效。
-     * 合并成一次调用后 count 与 ids 取自同一快照，窗口消失。 */
-    cred_recon_job_t * job = (cred_recon_job_t *)calloc(1, sizeof(*job));
-    if(job == NULL) return;                              /* 分配失败：下个 tick 再试，不算已跑 */
+    cred_recon_job_t *job = calloc(1, sizeof(*job));
+    if (!job) return;
 
+    /* 数量和编号取同一份快照，避免与模组重连交错。 */
     int32_t count = hal_face_module_users(job->ids, CRED_RECON_MAX_IDS);
-    if(count < 0) {                                      /* -1 无此概念 / -2 尚未取得：不触发 */
+    if (count < 0) {
         free(job);
         return;
     }
-    if(count > CRED_RECON_MAX_IDS) count = CRED_RECON_MAX_IDS;   /* 与已写入的 ids 数对齐 */
-
-    job->count = count;
-    s_done = true;                                       /* 投递即置位：杜绝重复对账 */
-    worker_post(cred_reconcile_worker, job, cred_reconcile_done);
+    job->count = count > CRED_RECON_MAX_IDS ? CRED_RECON_MAX_IDS : count;
+    if (!worker_try_post(cred_reconcile_worker, job, cred_reconcile_done)) {
+        free(job);
+        return;
+    }
+    s_done = true;
 }
 
 void cred_reconcile_reset(void)
