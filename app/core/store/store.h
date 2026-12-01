@@ -100,8 +100,8 @@ int user_verify_pin(const char *name, const char *pin);  /* 0=通过 1=错误 2=
 int pin_hash(const char *pin, uint8_t *salt_out, char *hash_hex_out);  /* 生成新哈希，0=成功 */
 int pin_check(const char *pin, const char *salt_hex, const char *hash_hex); /* 0=匹配 */
 const safe_policy_t * user_policy(void);                 /* 当前策略（内部静态，读内存，很快） */
-void user_policy_set(int max_failed, int lock_seconds);   /* 改策略并写盘 */
-void user_policy_set_face(int otp_after, int timeout_s);  /* 改人脸策略并写盘 */
+bool user_policy_set(int max_failed, int lock_seconds);   /* 改策略并写盘 */
+bool user_policy_set_face(int otp_after, int timeout_s);  /* 改人脸策略并写盘 */
 /* 虚位密码开关并写盘。注意实现顺序是「先读文件同步，再改内存，最后写」：
  * 如果先改内存再读文件，刚改的值会被文件里的旧值覆盖。 */
 void user_policy_set_enroll_mode(bool five_way);  /* 录入模式（单帧 / 五向）并写盘 */

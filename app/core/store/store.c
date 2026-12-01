@@ -1,20 +1,11 @@
-/**
- * @file store.c
- * 数据存储实现（DESIGN.md §4）：JSON 文件 + 抽象存储层。
- *
- * 三份文件（DESIGN.md §4.2）：
- *   users.json    —— 多用户 / 角色 / PIN 哈希 / 盐 / 防暴力计数（只存哈希）
- *   network.json  —— SSID / 加密方式 / psk_enc（经 crypto 认证加密后 hex 存储）
- *   safe.log      —— 审计日志，JSON Lines 明文追加，滚动截断
- *
- * 内置极简 JSON 读写器（仅服务于本模块固定 schema，不做通用库）。
- */
+/* 用户表与网络配置原子替换，审计日志按行追加。 */
 #include "core/store/store.h"
-#include "core/store/store_cache.h"  /* 只读快照缓存：worker 在读写盘后发布，主线程只读 */
-#include "core/config.h"       /* 运行期配置快照（SAFE_LOG_MAX 等） */
+#include "core/store/store_cache.h"
+#include "core/config.h"
 #include "core/support/crypto.h"
-#include "hal/hal_time.h"        /* R2：时间源统一走 HAL，业务层不直接读系统时钟 */
+#include "hal/hal_time.h"
 #include "app_version.h"          /* SAFE_DATA_DIR：编译期数据目录 */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +15,7 @@
   #include <direct.h>
   #include <io.h>
   #define MKDIR(p) _mkdir(p)
-  #define localtime_r(tp, tmp) localtime_s(tmp, tp)
+  #define localtime_r(tp, tmp) (localtime_s(tmp, tp) == 0 ? (tmp) : NULL)
   #define fileno(f) _fileno(f)      /* 原子写需要的文件描述符 / 落盘原语（MSVC 命名） */
   #define fsync(fd) _commit(fd)
 #else
@@ -38,14 +29,7 @@
 
 /* ---------------- 常量 ---------------- */
 #define PBKDF2_ITER_USER  10000u   /* PIN 哈希迭代次数 */
-/* 日志滚动保留条数：默认值单一来源于 config 层（APP_CFG_LOG_MAX_DEFAULT），
- * 运行期由 SAFE_LOG_MAX 覆盖。D6：原先此处硬编码 500，导致 app_config 里的
- * log_max_entries / SAFE_LOG_MAX 形同虚设。 */
-static int log_retention_max(void)
-{
-    int m = app_config()->log_max_entries;
-    return (m > 0) ? m : APP_CFG_LOG_MAX_DEFAULT;
-}
+#define LOG_MAX_BYTES (128u * 1024u)
 
 #define USERS_FILE  "users.json"
 #define NET_FILE    "network.json"
@@ -149,62 +133,82 @@ static char *read_file_alloc(const char *path)
     return buf;
 }
 
-/* fsync 父目录：rename 只改了内存里的目录项，目录本身不落盘的话掉电后可能
- * 既看不到新文件也看不到旧文件。POSIX 要求显式同步父目录才能保住 rename。 */
-static void fsync_parent_dir(const char *path)
+static bool sync_fd(int fd)
+{
+    int rc;
+    do {
+        rc = fsync(fd);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0;
+}
+
+static bool fsync_parent_dir(const char *path)
 {
 #if defined(_WIN32)
-    (void)path;                      /* Windows 没有目录 fsync 语义，保持空实现 */
+    (void)path;
+    return true;
 #else
-    char dup[600];
-    size_t n = strlen(path);
-    if(n == 0 || n >= sizeof(dup)) return;
-    memcpy(dup, path, n + 1);
-    char *slash = strrchr(dup, '/');
-    if(!slash) return;               /* 没有目录成分，无法定位父目录 */
-    if(slash == dup) dup[1] = '\0';  /* "/xxx" 的父目录是根 "/" */
-    else            *slash = '\0';
-    int fd = open(dup, O_RDONLY);
-    if(fd < 0) return;
-    fsync(fd);
-    close(fd);
+    char dir[600];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(dir)) return false;
+    memcpy(dir, path, len + 1);
+
+    char *slash = strrchr(dir, '/');
+    if (!slash) strcpy(dir, ".");
+    else if (slash == dir) slash[1] = '\0';
+    else *slash = '\0';
+
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = sync_fd(fd);
+    return close(fd) == 0 && ok;
 #endif
 }
 
-/* 原子替换写：tmp → fsync → rename → fsync(父目录)。
- *
- * 为什么不能直接 fwrite 覆盖：覆盖写存在一个"只写了一半"的时间窗，掉电或进程
- * 崩溃后 users.json 会变成截断的 JSON，全库解析失败等于全员无法开锁
- * （技术路线规约 §10 风险项 R1，最高优先）。
- *
- * rename 在同一文件系统内是原子的：任意时刻读目标路径，要么拿到完整旧内容，
- * 要么拿到完整新内容，没有中间态。两次 fsync 分别保证"数据落盘"与"目录项落盘"，
- * 缺任何一个都保不住 rename 的结果。
- *
- * users.json 与 network.json 共用本函数；落盘由后台 worker 串行调用，
- * 因此临时文件名可以用固定的 .tmp 后缀（崩溃残留会在下次写时被覆盖）。 */
-static bool write_file_all(const char *path, const char *data, size_t len)
+static bool flush_close(FILE *file)
 {
-    if(!path || !data) return false;
+    bool ok = fflush(file) == 0 && sync_fd(fileno(file));
+    return fclose(file) == 0 && ok;
+}
+
+/* rename 提交可见版本。父目录同步成功后，才能报告持久化成功。 */
+static bool write_file_all(const char *path, const char *data, size_t len,
+                           bool *replaced)
+{
+    if (replaced) *replaced = false;
+    if (!path || !data) return false;
 
     char tmp[600];
     int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    if(n < 0 || (size_t)n >= sizeof(tmp)) return false;
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return false;
 
-    FILE *f = fopen(tmp, "wb");
-    if(!f) return false;
+#if defined(_WIN32)
+    FILE *file = fopen(tmp, "wb");
+#else
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        remove(tmp);
+        return false;
+    }
+    FILE *file = fdopen(fd, "wb");
+    if (!file) {
+        close(fd);
+        remove(tmp);
+        return false;
+    }
+#endif
+    if (!file) return false;
 
-    bool ok = (fwrite(data, 1, len, f) == len);
-    /* 顺序不能变：先 flush 到内核，再 fsync 落盘，最后关闭。
-     * 只 fclose 的话数据还留在页缓存里，掉电即丢。 */
-    if(ok && fflush(f) != 0) ok = false;
-    if(ok && fsync(fileno(f)) != 0) ok = false;
-    if(fclose(f) != 0) ok = false;
-
-    if(!ok) { remove(tmp); return false; }
-    if(rename(tmp, path) != 0) { remove(tmp); return false; }
-    fsync_parent_dir(path);
-    return true;
+    bool written = fwrite(data, 1, len, file) == len;
+    bool synced = flush_close(file);
+    if (!written || !synced || rename(tmp, path) != 0) {
+        remove(tmp);
+        return false;
+    }
+    if (replaced) *replaced = true;
+    return fsync_parent_dir(path);
 }
 
 /* ==================================================================
@@ -378,19 +382,29 @@ static int js_arr_count(const char *arr)
 /* 生成端：字符串转义后写入 "..." */
 static void js_quote(const char *s, char *out, size_t cap)
 {
+    if (cap < 3) return;
     size_t o = 0;
-    if (o < cap) out[o++] = '"';
-    for (const char *q = s; *q && o + 1 < cap; q++) {
+    out[o++] = '"';
+
+    for (const char *q = s; *q; q++) {
+        char esc = '\0';
         switch (*q) {
-            case '"':  if (o + 2 < cap) { out[o++] = '\\'; out[o++] = '"'; } break;
-            case '\\': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = '\\'; } break;
-            case '\n': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = 'n'; } break;
-            case '\t': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = 't'; } break;
-            case '\r': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = 'r'; } break;
-            default:   out[o++] = *q; break;
+        case '"':  esc = '"'; break;
+        case '\\': esc = '\\'; break;
+        case '\n': esc = 'n'; break;
+        case '\t': esc = 't'; break;
+        case '\r': esc = 'r'; break;
+        }
+        size_t n = esc ? 2 : 1;
+        if (cap - o < n + 2) break;
+        if (esc) {
+            out[o++] = '\\';
+            out[o++] = esc;
+        } else {
+            out[o++] = (unsigned char)*q < 0x20 ? '?' : *q;
         }
     }
-    if (o + 1 < cap) out[o++] = '"';
+    out[o++] = '"';
     out[o] = '\0';
 }
 
@@ -610,7 +624,8 @@ static int load_users(safe_user_t **list, int *count, bool *ok)
     return 0;
 }
 
-static bool save_users(const safe_user_t *us, int n)
+static bool save_users_with_policy(const safe_user_t *us, int n,
+                                   const safe_policy_t *policy)
 {
     char path[560];
     file_path(USERS_FILE, path, sizeof(path));
@@ -621,14 +636,8 @@ static bool save_users(const safe_user_t *us, int n)
     char *buf = malloc(cap);
     if (!buf) return false;
     size_t o = 0;
-    /* QA-20：必须走 user_policy() 取**加锁快照**，不能直接取 &g_policy ——
-     * 本函数在 worker 线程写盘，而主线程可能同时在改策略，直接取地址会让
-     * 下面 7 次字段读取与写入并发（TSan 实锤的竞争点之一）。 */
-    const safe_policy_t *p = user_policy();
+    const safe_policy_t *p = policy ? policy : user_policy();
     int w;
-    /* QA-13：snprintf 返回「本应写入的长度」，截断时 o 会越过 cap，
-       后续 cap - o 因 size_t 无符号下溢成巨大值 → 越界写堆。
-       这里每次都校验返回值，越界即放弃，绝不累积下溢。 */
     w = snprintf(buf + o, cap - o,
         "{\n  \"version\": 1,\n  \"policy\": {\"pin_min_len\": %d, \"pin_max_len\": %d, "
         "\"max_failed\": %d, \"lock_seconds\": %d, \"face_otp_after\": %d, "
@@ -648,12 +657,24 @@ static bool save_users(const safe_user_t *us, int n)
     w = snprintf(buf + o, cap - o, "  ]\n}\n");
     if (w < 0 || (size_t)w >= cap - o) { free(buf); return false; }
     o += (size_t)w;
-    bool r = write_file_all(path, buf, o);
+    bool replaced;
+    bool durable = write_file_all(path, buf, o, &replaced);
     free(buf);
-    /* 落盘成功 → 刷新只读快照缓存（写侧），让主线程的 user_count / find_by_id
-     * 不必再读盘（QA-21：整表读盘在主线程会卡死 20ms 泵）。 */
-    if (r) store_cache_publish_users(us, n);
-    return r;
+    if (replaced) {
+        /* 缓存跟随已可见的版本，包括目录同步失败的情况。 */
+        if (policy) {
+            pthread_mutex_lock(&g_policy_mutex);
+            g_policy = *policy;
+            pthread_mutex_unlock(&g_policy_mutex);
+        }
+        store_cache_publish_users(us, n);
+    }
+    return durable;
+}
+
+static bool save_users(const safe_user_t *us, int n)
+{
+    return save_users_with_policy(us, n, NULL);
 }
 
 int user_load_all(safe_user_t **list, int *count)
@@ -952,18 +973,7 @@ int user_face_set(int user_id, int face_id)
 
 const safe_policy_t * user_policy(void)
 {
-    /* ★ 线程安全（QA-20）：快照放**线程局部存储**。
-     *
-     * 原实现是函数内 `static safe_policy_t snap` —— 它只解决了「调用方
-     * 直接持有 &g_policy」，却引入了自己的竞争：
-     *   ① 两个线程同时调用会互相覆盖同一份 snap，先返回者拿到的内容已被改写；
-     *   ② 调用方在锁外读 snap 的字段时，另一线程可能正在锁内写 snap。
-     * 本函数有 14 处调用点（UI 层为主），而 g_policy 会被 worker 线程改
-     * （user_policy_set* / load_users 回写），所以这是真实可达的竞争。
-     *
-     * 用 __thread（GCC/Clang 在 ARM 与 x86 均支持）而非「改成传 buffer 的签名」，
-     * 是为了不动那 14 处调用点、把风险压到最小。每线程一份 32 字节，代价可忽略。
-     * 注：g_policy 自身的读写仍由 g_policy_mutex 保护（见 user_policy_set*）。 */
+    /* 快照仅在当前线程使用，下次调用会更新。 */
     static __thread safe_policy_t snap;
     pthread_mutex_lock(&g_policy_mutex);
     snap = g_policy;
@@ -971,64 +981,46 @@ const safe_policy_t * user_policy(void)
     return &snap;
 }
 
-/* ★ 策略落盘的顺序不变式（2026-09-16 修复）：
- * load_users() 会把 users.json 里的 policy 读出来同步回 g_policy。因此三个
- * user_policy_set* 必须严格按「先 load（同步基线）→ 改内存 → 最后 save」执行。
- * 修复前 user_policy_set / user_policy_set_face 是「先改内存 → 再 load」：
- * load 的回写把刚改的 max_failed / lock_seconds / 人脸阈值原样冲掉，
- * 于是 SYSTEM 页「保存策略」改的值重启即丢（磁盘上仍是旧值）。
- * 注意 save_users() 写的是全局 g_policy，所以这三步之间不能插入其它策略写入。 */
-void user_policy_set(int max_failed, int lock_seconds)
-{
-    /* 落盘：先读出全部用户（同时把文件里的 policy 同步进 g_policy），再改内存 */
-    safe_user_t *us = NULL;
-    int n = 0;
-    load_users(&us, &n, NULL);
-
-    pthread_mutex_lock(&g_policy_mutex);
-    if (max_failed >= 1 && max_failed <= 10) g_policy.max_failed = max_failed;
-    if (lock_seconds >= 5 && lock_seconds <= 3600) g_policy.lock_seconds = lock_seconds;
-    pthread_mutex_unlock(&g_policy_mutex);
-
-    /* QA-24：users.json 缺失/损坏导致 n==0 时，策略修改（阈值/虚位开关）也必须落盘，
-       否则 SYSTEM 页改的值重启即丢。save_users(NULL,0) 产出合法空数组 JSON。 */
-    if (n > 0) save_users(us, n);
-    else       save_users(NULL, 0);
-    user_list_free(us);
-}
-
-void user_policy_set_face(int otp_after, int timeout_s)
+/* 策略从磁盘加载后编辑，随用户表一起提交。 */
+bool user_policy_set(int max_failed, int lock_seconds)
 {
     safe_user_t *us = NULL;
     int n = 0;
     load_users(&us, &n, NULL);
 
-    pthread_mutex_lock(&g_policy_mutex);
-    if (otp_after >= 1 && otp_after <= 10)      g_policy.face_otp_after = otp_after;
-    if (timeout_s >= 3  && timeout_s <= 120)    g_policy.face_verify_timeout_s = timeout_s;
-    pthread_mutex_unlock(&g_policy_mutex);
+    safe_policy_t policy = *user_policy();
+    if (max_failed >= 1 && max_failed <= 10) policy.max_failed = max_failed;
+    if (lock_seconds >= 5 && lock_seconds <= 3600) policy.lock_seconds = lock_seconds;
 
-    /* QA-24：users.json 缺失/损坏导致 n==0 时，策略修改（阈值/虚位开关）也必须落盘，
-       否则 SYSTEM 页改的值重启即丢。save_users(NULL,0) 产出合法空数组 JSON。 */
-    if (n > 0) save_users(us, n);
-    else       save_users(NULL, 0);
+    bool ok = save_users_with_policy(us, n, &policy);
     user_list_free(us);
+    return ok;
 }
 
-/* 虚位密码开关（FR-18）落盘 —— 与上面两个 setter 同一顺序不变式。 */
-/* 录入模式（单帧/五向）落盘 —— 与其它 setter 同一顺序不变式：
- * 先 load（同步基线）→ 改内存 → 最后 save。 */
+bool user_policy_set_face(int otp_after, int timeout_s)
+{
+    safe_user_t *us = NULL;
+    int n = 0;
+    load_users(&us, &n, NULL);
+
+    safe_policy_t policy = *user_policy();
+    if (otp_after >= 1 && otp_after <= 10) policy.face_otp_after = otp_after;
+    if (timeout_s >= 3 && timeout_s <= 120) policy.face_verify_timeout_s = timeout_s;
+
+    bool ok = save_users_with_policy(us, n, &policy);
+    user_list_free(us);
+    return ok;
+}
+
 void user_policy_set_enroll_mode(bool five_way)
 {
     safe_user_t *us = NULL;
     int n = 0;
     load_users(&us, &n, NULL);
-    pthread_mutex_lock(&g_policy_mutex);
-    g_policy.enroll_five_way = five_way;
-    pthread_mutex_unlock(&g_policy_mutex);
+    safe_policy_t policy = *user_policy();
+    policy.enroll_five_way = five_way;
 
-    if (n > 0) save_users(us, n);
-    else       save_users(NULL, 0);
+    save_users_with_policy(us, n, &policy);
     user_list_free(us);
 }
 
@@ -1037,13 +1029,10 @@ void user_policy_set_virtual_pin(bool enable)
     safe_user_t *us = NULL;
     int n = 0;
     load_users(&us, &n, NULL);
-    pthread_mutex_lock(&g_policy_mutex);
-    g_policy.virtual_pin_enable = enable;
-    pthread_mutex_unlock(&g_policy_mutex);
-    /* QA-24：users.json 缺失/损坏导致 n==0 时，策略修改（阈值/虚位开关）也必须落盘，
-       否则 SYSTEM 页改的值重启即丢。save_users(NULL,0) 产出合法空数组 JSON。 */
-    if (n > 0) save_users(us, n);
-    else       save_users(NULL, 0);
+    safe_policy_t policy = *user_policy();
+    policy.virtual_pin_enable = enable;
+
+    save_users_with_policy(us, n, &policy);
     user_list_free(us);
 }
 
@@ -1161,7 +1150,7 @@ static bool save_nets(const net_entry_t *ns, int n)
     w = snprintf(buf + o, cap - o, "  ]\n}\n");
     if (w < 0 || (size_t)w >= cap - o) { free(buf); return false; }
     o += (size_t)w;
-    bool r = write_file_all(path, buf, o);
+    bool r = write_file_all(path, buf, o, NULL);
     free(buf);
     return r;
 }
@@ -1217,9 +1206,34 @@ int net_get_psk(const char *ssid, char *psk_out, size_t cap)
     return r;
 }
 
-/* ==================================================================
- * safe.log（JSON Lines，追加 + 滚动截断）
- * ================================================================== */
+/* 读取限额内的完整日志行，剔除边界上的残行。 */
+static char *read_log_tail(FILE *file, long size, size_t limit, size_t *out_len)
+{
+    size_t len = (size_t)size < limit ? (size_t)size : limit;
+    long offset = size - (long)len;
+    if (fseek(file, offset > 0 ? offset - 1 : 0, SEEK_SET) != 0) return NULL;
+
+    bool partial = offset > 0 && fgetc(file) != '\n';
+    char *data = malloc(len + 1);
+    if (!data) return NULL;
+    if (fread(data, 1, len, file) != len || ferror(file)) {
+        free(data);
+        return NULL;
+    }
+
+    size_t start = 0;
+    if (partial) {
+        char *nl = memchr(data, '\n', len);
+        start = nl ? (size_t)(nl - data) + 1 : len;
+    }
+    while (len > start && data[len - 1] != '\n') len--;
+    len -= start;
+    if (start > 0) memmove(data, data + start, len);
+    data[len] = '\0';
+    *out_len = len;
+    return data;
+}
+
 int log_append(const char *evt, const char *user, int res, const char *detail)
 {
     if (!evt) return -1;
@@ -1229,145 +1243,129 @@ int log_append(const char *evt, const char *user, int res, const char *detail)
 
     time_t now = (time_t)hal_time();
     struct tm tmv;
-    localtime_r(&now, &tmv);
     char ts[24];
-    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tmv);
+    if (!localtime_r(&now, &tmv) || !strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tmv))
+        return -1;
 
-    char eq[64], uq[96], dq[192];
-    js_quote(evt,    eq, sizeof(eq));
+    char eq[64], uq[96], dq[192], entry[512];
+    js_quote(evt, eq, sizeof(eq));
     js_quote(user ? user : "-", uq, sizeof(uq));
     js_quote(detail ? detail : "", dq, sizeof(dq));
+    int len = snprintf(entry, sizeof(entry),
+                       "{\"ts\":\"%s\",\"evt\":%s,\"user\":%s,\"res\":%d,\"detail\":%s}\n",
+                       ts, eq, uq, res ? 1 : 0, dq);
+    if (len < 0 || (size_t)len >= sizeof(entry)) return -1;
 
-    FILE *f = fopen(path, "ab");
-    if (!f) return -1;
-    fprintf(f, "{\"ts\":\"%s\",\"evt\":%s,\"user\":%s,\"res\":%d,\"detail\":%s}\n",
-            ts, eq, uq, res ? 1 : 0, dq);
-    /* QA-11：追加后必须 fsync。否则掉电时最后一条可能只写了一半 ——
-     * 留下的「无换行结尾的残缺行」正是 QA-01（log_query 越界写）的触发源，
-     * 这里 fsync 是从源头减少半行。 */
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
+    FILE *file = fopen(path, "r+b");
+    if (!file)
+        return errno == ENOENT && write_file_all(path, entry, (size_t)len, NULL) ? 0 : -1;
 
-    /* 滚动截断：超过上限时保留最后 N 条（临时文件 + rename，避免就地读写冲突） */
-    FILE *rf = fopen(path, "rb");
-    if (rf) {
-        int lines = 0;
-        int c;
-        bool in_str = false;
-        while ((c = fgetc(rf)) != EOF) {
-            if (c == '"') in_str = !in_str;
-            if (c == '\n' && !in_str) lines++;
-        }
-        fclose(rf);
-        if (lines > log_retention_max()) {
-            int skip = lines - log_retention_max();
-            char tmp_path[576];
-            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-            FILE *nf = fopen(path, "rb");
-            FILE *tf = fopen(tmp_path, "wb");
-            /* QA-22（严重）：原实现在 **nf 打开失败而 tf 成功** 时仍会 rename ——
-             * 用**空的临时文件**覆盖整份 safe.log，等于把全部审计日志抹掉。
-             * 修法：只有「源与临时文件都打开成功」且「写入无错」时才 rename；
-             *       其余一律删除临时文件、保留原文件 —— 宁可日志超上限，
-             *       也绝不能把审计链整条弄丢。 */
-            bool rotate_ok = false;
-            if (nf && tf) {
-                int cur = 0, wc;
-                bool ins = false;
-                while ((wc = fgetc(nf)) != EOF) {
-                    if (wc == '"') ins = !ins;
-                    if (wc == '\n' && !ins) {
-                        cur++;
-                        if (cur > skip) fputc(wc, tf);   /* 保留第 skip+1 行起的换行 */
-                    } else if (cur >= skip) {
-                        fputc(wc, tf);                   /* 第 skip+1 行起才写内容 */
-                    }
-                }
-                rotate_ok = !ferror(tf);
-                if (rotate_ok) {
-                    fflush(tf);
-                    fsync(fileno(tf));      /* QA-11：临时文件先落盘再 rename */
-                }
-            }
-            if (nf) fclose(nf);
-            if (tf) fclose(tf);
-            if (rotate_ok) {
-                if (rename(tmp_path, path) == 0) fsync_parent_dir(path);
-                else remove(tmp_path);
-            } else {
-                remove(tmp_path);
-            }
-        }
+    long size = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
+    if (size < 0) {
+        fclose(file);
+        return -1;
     }
-    return 0;
+
+    bool rotate = (size_t)size > LOG_MAX_BYTES - (size_t)len;
+    if (!rotate && size > 0 && fseek(file, -1, SEEK_END) != 0) {
+        fclose(file);
+        return -1;
+    }
+    int last = !rotate && size > 0 ? fgetc(file) : '\n';
+    if (last == EOF) {
+        fclose(file);
+        return -1;
+    }
+
+    if (rotate || last != '\n') {
+        /* 轮转后保留近一半空间，避免每次追加都重写日志。 */
+        size_t keep = rotate ? LOG_MAX_BYTES / 2 : LOG_MAX_BYTES - (size_t)len;
+        size_t retained;
+        char *data = read_log_tail(file, size, keep, &retained);
+        fclose(file);
+        if (!data) return -1;
+        char *buf = realloc(data, retained + (size_t)len);
+        if (!buf) {
+            free(data);
+            return -1;
+        }
+        memcpy(buf + retained, entry, (size_t)len);
+        bool ok = write_file_all(path, buf, retained + (size_t)len, NULL);
+        free(buf);
+        return ok ? 0 : -1;
+    }
+
+    bool written = fseek(file, 0, SEEK_END) == 0 &&
+                   fwrite(entry, 1, (size_t)len, file) == (size_t)len;
+    bool synced = flush_close(file);
+    return written && synced && fsync_parent_dir(path) ? 0 : -1;
 }
 
 int log_query(const char *evt_filter, int res_filter, log_entry_t **out, int *count)
 {
+    if (!out || !count) return -1;
     *out = NULL;
     *count = 0;
+
     char path[560];
     file_path(LOG_FILE, path, sizeof(path));
-    char *data = read_file_alloc(path);
-    if (!data) return 0;
+    FILE *file = fopen(path, "rb");
+    if (!file) return errno == ENOENT ? 0 : -1;
 
-    /* QA-01（语义面）：先丢弃末尾「无换行结尾」的残缺半行。
-     * 掉电 / kill -9 时 log_append 可能只写下半条记录，它不是一条有效日志；
-     * 若放任它参与解析，日志页会凭空多出一条四个字段全空的条目。
-     * 注意：仅截断末尾那一段，其前的完整行必须保留。 */
-    size_t dlen = strlen(data);
-    if (dlen > 0 && data[dlen - 1] != '\n') {
-        char *last_nl = strrchr(data, '\n');
-        if (last_nl) *last_nl = '\0';   /* 截掉半行，保留其前的完整行 */
-        else         data[0]  = '\0';   /* 整份文件仅一行且不完整 -> 视为空 */
+    long size = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
+    size_t len;
+    char *data = size >= 0 ? read_log_tail(file, size, LOG_MAX_BYTES, &len) : NULL;
+    fclose(file);
+    if (!data) return -1;
+    if (len == 0) {
+        free(data);
+        return 0;
     }
 
-    /* 统计行数 */
-    int total = 0;
-    for (char *p = data; *p; p++) if (*p == '\n') total++;
-
-    /* QA-01：strtok 切出的「段数」= 完整行数 + 末尾半行（无 '\n' 结尾的残缺记录）。
-     * 掉电 / kill -9 时 log_append 可能只写下半行，段数比 '\n' 个数多 1，
-     * 按 total 分配会越界写 sizeof(log_entry_t) 字节。故容量取 total + 1。 */
-    size_t cap = (size_t)total + 1;
-    log_entry_t *arr = calloc(cap, sizeof(log_entry_t));
-    if (!arr) { free(data); return -1; }
+    int limit = app_config()->log_max_entries;
+    if (limit <= 0) limit = APP_CFG_LOG_MAX_DEFAULT;
 
     int n = 0;
-    /* QA-12：用 strtok_r 而非 strtok —— 本函数会在 **worker 线程** 被调用
-     * （经 astore_query_log），而 strtok 跨调用持有静态状态，与其它线程的
-     * strtok 调用会互相破坏（非线程安全）。 */
-    char *saveptr = NULL;
-    char *line = strtok_r(data, "\n", &saveptr);
-    while (line) {
-        const char *obj = line;
-        log_entry_t e;
-        memset(&e, 0, sizeof(e));
-        js_get_str(obj, "ts", e.ts, sizeof(e.ts));
-        js_get_str(obj, "evt", e.evt, sizeof(e.evt));
-        js_get_str(obj, "user", e.user, sizeof(e.user));
-        long rv = 0;
-        js_get_int(obj, "res", &rv);
-        e.res = (int)rv;
-        js_get_str(obj, "detail", e.detail, sizeof(e.detail));
+    char *first = data;
+    for (size_t i = len; i > 0; i--) {
+        if (data[i - 1] != '\n') continue;
+        if (n == limit) {
+            first = data + i;
+            break;
+        }
+        n++;
+    }
 
-        if (evt_filter && strcmp(e.evt, evt_filter) != 0) { line = strtok_r(NULL, "\n", &saveptr); continue; }
-        if (res_filter >= 0 && e.res != res_filter) { line = strtok_r(NULL, "\n", &saveptr); continue; }
-        if (n >= (int)cap) break;      /* QA-01：防御性守卫，绝不越界写 */
-        arr[n++] = e;
-        line = strtok_r(NULL, "\n", &saveptr);
+    log_entry_t *entries = calloc((size_t)n, sizeof(*entries));
+    if (!entries) {
+        free(data);
+        return -1;
+    }
+
+    /* 倒序遍历，从最近写入的记录开始。 */
+    int matches = 0;
+    for (char *end = data + len; end > first;) {
+        *--end = '\0';
+        char *line = end;
+        while (line > first && line[-1] != '\n') line--;
+        end = line;
+
+        log_entry_t entry = {0};
+        js_get_str(line, "ts", entry.ts, sizeof(entry.ts));
+        js_get_str(line, "evt", entry.evt, sizeof(entry.evt));
+        js_get_str(line, "user", entry.user, sizeof(entry.user));
+        long result = 0;
+        js_get_int(line, "res", &result);
+        entry.res = (int)result;
+        js_get_str(line, "detail", entry.detail, sizeof(entry.detail));
+        if (entry.evt[0] == '\0') continue;
+        if (evt_filter && strcmp(entry.evt, evt_filter) != 0) continue;
+        if (res_filter >= 0 && entry.res != res_filter) continue;
+        entries[matches++] = entry;
     }
     free(data);
-
-    /* 倒序：最新在前 */
-    for (int i = 0; i < n / 2; i++) {
-        log_entry_t t = arr[i];
-        arr[i] = arr[n - 1 - i];
-        arr[n - 1 - i] = t;
-    }
-    *out = arr;
-    *count = n;
+    *out = entries;
+    *count = matches;
     return 0;
 }
 
@@ -1393,19 +1391,7 @@ bool store_init(void)
     FILE *f = fopen(path, "rb");
     if (f) {
         fclose(f);
-        /* ★ 启动时就把 policy 装进内存（2026-09-21 修）。
-         *
-         * 此前这里直接 return —— g_policy 保持**编译期默认值**
-         * （`{4,8,5,30,3,10,true,false}`，其中 enroll_five_way=false），
-         * 直到 UI/业务第一次调用 load_users() 才把盘上的真值读进来。
-         * 后果：app_main 里那句「把持久化录入模式同步给后端」在**启动早期**执行，
-         * 拿到的是默认的 false → 后端被设成单帧；而界面上明明存着五向。
-         * 用户实测：users.json 里 enroll_five_way=true，启动日志却是
-         * 「录入模式切换 → 单帧」—— 正是本行造成的。
-         *
-         * 之所以放在 init 而不是推迟同步调用点：**初始化内存态本来就是
-         * store_init 的职责**，任何「启动早期读 policy」的代码都该拿到真值，
-         * 不该逐处去规避。 */
+        /* 启动时同步策略与用户缓存。 */
         safe_user_t *us = NULL;
         int n = 0;
         load_users(&us, &n, NULL);   /* 副作用即填充 g_policy */
@@ -1420,16 +1406,7 @@ bool store_init(void)
     strncpy(boot.role, "admin", sizeof(boot.role) - 1);
     strncpy(boot.auth_method, "pin", sizeof(boot.auth_method) - 1);
     boot.enabled = true;
-    /* 阶段 1 演示预置：管理员绑定人脸 id=1、启用 TOTP（固定演示密钥便于验收）。
-     * 仅 bootstrap（首次无 users.json）生效；已存在数据时按文件字段读取。 */
-    /* QA-26：出厂预置管理员**不得**预填 face_id 与 face_enable。
-     * 原实现写 face_id=1 / face_enable=true，但设备上根本没有 id=1 的模组模板
-     * （FM225 未接或从未录入）—— 于是界面显示一个并不存在的人脸绑定：
-     *   ① 违反不变式「face_enable == true ⟹ face_id >= 0 且模板真实存在」；
-     *   ② 用户刷脸必失败（user_find_by_face 命中不到真模板）；
-     *   ③ 启动对账会把它判成孤儿凭据，产生一条误导性的告警。
-     * 正确做法：预置时无绑定（face_id=-1 / face_enable=false），
-     * 由用户后续走正常录入流程绑定 —— 那时 face_id 才是模组真实分配的。 */
+    /* 默认管理员须经实际录入后绑定模组凭据。 */
     boot.face_id = -1;
     boot.face_enable = false;
     boot.totp_enable = true;

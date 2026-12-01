@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "core/store/store.h"
 #include "core/config.h"
@@ -216,7 +217,7 @@ int main(void)
     CHECK(n >= 1);
     free(logs);
 
-    /* ---- 日志滚动上限来自运行期配置（D6）：SAFE_LOG_MAX 必须生效 ---- */
+    /* 查询条数兼容 SAFE_LOG_MAX。 */
     setenv("SAFE_LOG_MAX", "3", 1);
     app_config_init();
     CHECK(app_config()->log_max_entries == 3);
@@ -224,9 +225,34 @@ int main(void)
     log_entry_t * rlogs = NULL;
     int rn = 0;
     CHECK(log_query(NULL, -1, &rlogs, &rn) == 0);
-    CHECK(rn == 3);                 /* 只保留最后 3 条，其余滚动截断 */
+    CHECK(rn == 3);
     free(rlogs);
     unsetenv("SAFE_LOG_MAX");
+
+    /* 兼容旧日志并在轮转后保留最近的完整记录。 */
+    char log_path[256];
+    snprintf(log_path, sizeof(log_path), "%ssafe.log", store_dir());
+    FILE *legacy = fopen(log_path, "wb");
+    CHECK(legacy != NULL);
+    for (int i = 0; i < 3000; i++) {
+        CHECK(fprintf(legacy, "{\"ts\":\"t\",\"evt\":\"UNLOCK\",\"user\":\"carol2\","
+                              "\"res\":1,\"detail\":\"old-%d\"}\n", i) > 0);
+    }
+    CHECK(fputs("{\"evt\":\"incomplete", legacy) >= 0);
+    CHECK(fclose(legacy) == 0);
+    struct stat st;
+    CHECK(stat(log_path, &st) == 0);
+    CHECK(st.st_size > 128 * 1024);
+
+    CHECK(log_append("UNLOCK", "carol2", 1, "newest") == 0);
+    CHECK(stat(log_path, &st) == 0);
+    CHECK(st.st_size <= 128 * 1024);
+    CHECK(log_query("UNLOCK", -1, &rlogs, &rn) == 0);
+    CHECK(rn >= 2);
+    CHECK(strcmp(rlogs[0].detail, "newest") == 0);
+    CHECK(strcmp(rlogs[1].detail, "old-2999") == 0);
+    free(rlogs);
+
 
     /* ---- 网络 PSK 可逆加解密 ---- */
     CHECK(net_add_wifi("TestAP", "WPA2", "secret123") == 0);
