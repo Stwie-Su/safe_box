@@ -1,18 +1,7 @@
-/**
- * @file totp.c
- * RFC 6238 TOTP 实现。依赖 core/sha1.c（HMAC-SHA1），不依赖 OpenSSL。
- *
- * 实现要点与踩坑记录：
- *   1) Base32 是「5 bit 一组」的位流，不是字符映射表拼接。逐字符累加到
- *      一个 uint32_t 缓冲、够 8 bit 就吐一个字节，才是正确写法。
- *   2) HOTP 的计数器 C 必须是 8 字节【大端】。写成小端会得到完全对不上、
- *      但看起来"也是 6 位数字"的错误结果，排查成本极高。
- *   3) 动态截断的偏移量取摘要最后一个字节的【低 4 位】(0..15)，
- *      取 DB 时要从 offset 连读 4 字节并清掉最高符号位 (& 0x7fffffff)。
- *   4) 防重放靠调用方持久化 last_counter，本模块只负责"必须严格大于"的比较。
- */
+/* RFC 6238 动态码。调用方持久化已使用的时间片。 */
 #include "core/auth/totp.h"
 #include "core/support/sha1.h"
+#include "core/support/crypto.h"
 #include "hal/hal_time.h"       /* R2：时间源统一走 HAL，不直接读系统时钟 */
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,24 +63,11 @@ static int base32_encode(const uint8_t * in, size_t in_len, char * out, size_t o
     return (int)o;
 }
 
-/* 随机字节：优先 /dev/urandom，失败退化为 rand()（此时安全性降级但功能可用） */
-static void fill_random(uint8_t * buf, size_t len)
-{
-    FILE * f = fopen("/dev/urandom", "rb");
-    if (f) {
-        size_t rd = fread(buf, 1, len, f);
-        fclose(f);
-        if (rd == len) return;
-    }
-    srand((unsigned)hal_time() ^ (unsigned)(uintptr_t)&f);
-    for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)(rand() & 0xFF);
-}
-
 int totp_secret_generate(char b32_out[TOTP_SECRET_B32])
 {
     if (!b32_out) return -1;
     uint8_t raw[16];
-    fill_random(raw, sizeof(raw));
+    if (!crypto_random_bytes(raw, sizeof(raw))) return -1;
     if (base32_encode(raw, sizeof(raw), b32_out, TOTP_SECRET_B32) < 0) return -1;
     return 0;
 }

@@ -164,7 +164,8 @@ auth_result_t auth_verify_totp_any(const char *code, char *out_user, size_t user
     return res;
 }
 
-auth_result_t auth_admin_verify_totp_user(const char *code, char *out_user, size_t user_cap)
+static auth_result_t verify_admin_totp(const char *code, char *out_user,
+                                       size_t user_cap, bool allow_demo)
 {
     if (out_user && user_cap) out_user[0] = '\0';
     if (!code || !*code) return AUTH_FAIL;
@@ -178,7 +179,9 @@ auth_result_t auth_admin_verify_totp_user(const char *code, char *out_user, size
     for (int i = 0; i < n; i++) {
         if (strcmp(us[i].role, "admin") != 0) continue;
         if (!us[i].enabled || !us[i].totp_enable) continue;
-        if (us[i].totp_secret[0] == '\0') continue;
+        /* 旧演示库中的公共种子无法证明管理员身份。 */
+        if (us[i].totp_secret[0] == '\0' ||
+            (!allow_demo && strcmp(us[i].totp_secret, "JBSWY3DPEHPK3PXP") == 0)) continue;
         if (us[i].lock_until > (int64_t)now) continue;
 
         int64_t used = 0;
@@ -197,9 +200,14 @@ auth_result_t auth_admin_verify_totp_user(const char *code, char *out_user, size
     return res;
 }
 
+auth_result_t auth_admin_verify_totp_user(const char *code, char *out_user, size_t user_cap)
+{
+    return verify_admin_totp(code, out_user, user_cap, false);
+}
+
 auth_result_t auth_admin_verify_totp(const char *code)
 {
-    return auth_admin_verify_totp_user(code, NULL, 0);
+    return verify_admin_totp(code, NULL, 0, true);
 }
 
 bool auth_is_locked(void)

@@ -15,29 +15,23 @@
 static const char *BUILTIN_PASSPHRASE = "lvgl-safe-demo-pp-v1";
 #define PBKDF2_ITER 10000u
 
-/* ----------------------------- CSPRNG ----------------------------- */
-/* 跨平台安全随机源：Windows 用 rand_s（CSPRNG），Linux 用 /dev/urandom。 */
-static void get_random(uint8_t *buf, size_t len)
+bool crypto_random_bytes(uint8_t *buf, size_t len)
 {
+    if (!buf) return false;
 #ifdef _WIN32
     for (size_t i = 0; i < len; i += sizeof(unsigned int)) {
-        unsigned int r = 0;
-        if (rand_s(&r) != 0) r = (unsigned int)rand();   /* 极端回退 */
-        size_t n = (len - i < sizeof(r)) ? (len - i) : sizeof(r);
-        memcpy(buf + i, &r, n);
+        unsigned int value;
+        if (rand_s(&value) != 0) return false;
+        size_t count = len - i < sizeof(value) ? len - i : sizeof(value);
+        memcpy(buf + i, &value, count);
     }
+    return true;
 #else
-    /* QA-23：同上 —— 忽略 fread 返回值会让 IV/随机数取自未初始化内存，
-     * 使 CBC 的语义安全性归零。校验读满，读不满一律走 rand() 兜底。 */
-    FILE *f = fopen("/dev/urandom", "rb");
-    bool rnd_ok = false;
-    if (f) {
-        rnd_ok = (fread(buf, 1, len, f) == len);
-        fclose(f);
-    }
-    if (!rnd_ok) {
-        for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)rand();
-    }
+    FILE *file = fopen("/dev/urandom", "rb");
+    if (!file) return false;
+    bool ok = fread(buf, 1, len, file) == len;
+    fclose(file);
+    return ok;
 #endif
 }
 
@@ -147,8 +141,8 @@ size_t crypto_encrypt(const char *plain, uint8_t *out, size_t out_cap)
     if (4 + CRYPTO_IVLEN + CRYPTO_SALTLEN + CRYPTO_MACLEN + padded > out_cap) return 0;
 
     uint8_t iv[CRYPTO_IVLEN], salt[CRYPTO_SALTLEN];
-    get_random(iv, CRYPTO_IVLEN);
-    get_random(salt, CRYPTO_SALTLEN);
+    if (!crypto_random_bytes(iv, sizeof(iv)) ||
+        !crypto_random_bytes(salt, sizeof(salt))) return 0;
 
     uint8_t enc_key[CRYPTO_KEYLEN], mac_key[CRYPTO_KEYLEN];
     derive_keys(salt, enc_key, mac_key);

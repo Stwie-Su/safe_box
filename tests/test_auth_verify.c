@@ -66,8 +66,7 @@ static void setup_store(void)
     store_set_dir(TEST_DATA_DIR);
     CHECK(store_init());
 
-    /* bootstrap 已建 admin（PIN 123456、role=admin、TOTP 已绑固定演示密钥）。
-     * 下面建的用户 PIN 都不与 "123456" 构成包含关系，避免虚位滑窗误命中。 */
+    /* store_init 已创建管理员。 */
     add_user("alice",  "user", "2345", 0, 0, 0, false);          /* 普通用户 */
     add_user("tvalid", "temp", "3456", (int64_t)hal_time() + 3600, 0, 0, false);
     add_user("texp",   "temp", "4567", (int64_t)hal_time() - 1,    0, 0, false);
@@ -187,7 +186,8 @@ int main(void)
         CHECK(strcmp(ad.role, "admin") == 0);
         char acode[8] = {0};
         CHECK(totp_at_time(ad.totp_secret, now, 6, acode, sizeof(acode)) == 0);
-        CHECK(auth_admin_verify_totp(acode) == AUTH_OK);
+        CHECK(auth_admin_verify_totp_user(acode, who, sizeof(who)) == AUTH_OK);
+        CHECK(strcmp(who, "admin") == 0);
         CHECK(auth_admin_verify_totp(acode) == AUTH_FAIL);        /* 重放被拒 */
         CHECK(auth_admin_verify_totp("000000") == AUTH_FAIL);
         clear_fail_counters();

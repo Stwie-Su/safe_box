@@ -1,6 +1,7 @@
 /* 用户表与网络配置原子替换，审计日志按行追加。 */
 #include "core/store/store.h"
 #include "core/store/store_cache.h"
+#include "core/auth/totp.h"
 #include "core/config.h"
 #include "core/support/crypto.h"
 #include "hal/hal_time.h"
@@ -448,24 +449,8 @@ static int from_hex(const char *hex, uint8_t *out, size_t cap)
 int pin_hash(const char *pin, uint8_t *salt_out, char *hash_hex_out)
 {
     if (!pin || !*pin) return -1;
-    /* QA-23：随机盐绝不能取自未初始化的栈内存 —— 那会让 PBKDF2 的防彩虹表
-     * 作用直接归零（盐可预测/重复 = 彩虹表可用）。
-     * 原实现忽略 fread 返回值：/dev/urandom **打开成功但读取不足**时，
-     * salt 里装的是上一次栈帧的残留数据（gcc 已报 -Wunused-result）。
-     * 修法：①栈上先清零；②校验 fread 是否读满；③读不满与打不开一律走
-     * rand() 兜底 —— 弱，但至少是「随机数」而不是「未知内存」。 */
     uint8_t salt[16];
-    memset(salt, 0, sizeof(salt));
-    FILE *f = fopen("/dev/urandom", "rb");
-    bool salt_ok = false;
-    if (f) {
-        salt_ok = (fread(salt, 1, sizeof(salt), f) == sizeof(salt));
-        fclose(f);
-    }
-    if (!salt_ok) {
-        srand((unsigned)hal_time());
-        for (size_t i = 0; i < sizeof(salt); i++) salt[i] = (uint8_t)rand();
-    }
+    if (!crypto_random_bytes(salt, sizeof(salt))) return -1;
     uint8_t dk[32];
     crypto_pbkdf2_sha256((const uint8_t *)pin, strlen(pin), salt, sizeof(salt),
                          PBKDF2_ITER_USER, dk, sizeof(dk));
@@ -1410,13 +1395,18 @@ bool store_init(void)
     boot.face_id = -1;
     boot.face_enable = false;
     boot.totp_enable = true;
-    strncpy(boot.totp_secret, "JBSWY3DPEHPK3PXP", sizeof(boot.totp_secret) - 1);
+    if (totp_secret_generate(boot.totp_secret) != 0) return false;
     time_t now = (time_t)hal_time();
     struct tm tmv;
     localtime_r(&now, &tmv);
     strftime(boot.created_at, sizeof(boot.created_at), "%Y-%m-%dT%H:%M:%S", &tmv);
+    const char *pin = getenv("SAFE_BOOTSTRAP_PIN");
+    if (!pin || !*pin) pin = BOOT_USER_PIN;
+    size_t pin_len = strlen(pin);
+    if (pin_len < 4 || pin_len > 8 || strspn(pin, "0123456789") != pin_len)
+        return false;
     uint8_t salt[16];
-    pin_hash(BOOT_USER_PIN, salt, boot.pin_hash);
+    if (pin_hash(pin, salt, boot.pin_hash) != 0) return false;
     to_hex(salt, sizeof(salt), boot.pin_salt);
     if (save_users(&boot, 1) == false) return false;
 

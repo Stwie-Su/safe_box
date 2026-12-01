@@ -31,6 +31,9 @@ size_t crypto_encrypt(const char *plain, uint8_t *out, size_t out_cap);
 /* 解密：in 解到 out（自动补 '\0'）。校验不过或格式不对返回 false。 */
 bool crypto_decrypt(const uint8_t *in, size_t in_len, char *out, size_t out_cap);
 
+/* 从系统随机源读取。失败时调用方必须放弃生成凭据。 */
+bool crypto_random_bytes(uint8_t *buf, size_t len);
+
 /* PBKDF2-HMAC-SHA256（只算一个 block，dklen <= 32）。
  * 计算 PIN 的哈希、派生密钥都用它。 */
 void crypto_pbkdf2_sha256(const uint8_t *pw, size_t pwlen,
